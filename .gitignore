@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+build/
+dist/
+*.spec
+*.part
+.DS_Store
+# local renders (may contain copyrighted audio)
+demo/
