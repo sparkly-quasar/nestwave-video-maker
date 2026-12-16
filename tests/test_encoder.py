@@ -14,13 +14,45 @@ def value_after(cmd, flag):
 
 
 def test_x264_args():
-    assert nvm.video_codec_args("x264", "1080") == ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
-    assert nvm.video_codec_args("x264", "1080", still_image=True)[-2:] == ["-tune", "stillimage"]
+    assert nvm.video_codec_args("x264", "1080", size_limit=False) == [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+    assert nvm.video_codec_args("x264", "1080", still_image=True, size_limit=False)[-2:] == [
+        "-tune", "stillimage"]
 
 
 def test_hardware_args_apple_silicon():
-    args = nvm.video_codec_args("hardware", "1080", still_image=True)
+    args = nvm.video_codec_args("hardware", "1080", still_image=True, size_limit=False)
     assert args == ["-c:v", "h264_videotoolbox", "-profile:v", "high", "-q:v", "75"]  # no x264 tune
+
+
+@pytest.mark.parametrize("encoder", ["x264", "hardware"])
+@pytest.mark.parametrize("res,cap,buf", [("720", "15M", "30M"), ("1080", "25M", "50M"),
+                                         ("1440", "40M", "80M"), ("2160", "80M", "160M")])
+def test_size_limit_caps_peak_bitrate_by_default(encoder, res, cap, buf):
+    args = nvm.video_codec_args(encoder, res)
+    assert value_after(args, "-maxrate") == cap and value_after(args, "-bufsize") == buf
+    assert "-maxrate" not in nvm.video_codec_args(encoder, res, size_limit=False)
+    # constant quality still decides calm scenes; the cap only trims busy ones
+    assert ("-crf" if encoder == "x264" else "-q:v") in args
+
+
+def test_size_limit_leaves_intel_fixed_bitrate_alone():
+    assert nvm.video_codec_args("hardware", "720", apple_silicon=False) == \
+        nvm.video_codec_args("hardware", "720", apple_silicon=False, size_limit=False)
+
+
+def test_command_passes_size_limit():
+    cmd = nvm.build_ffmpeg_command("set.wav", "cover.png", "o.mp4", res="720")
+    assert value_after(cmd, "-maxrate") == "15M"
+    cmd = nvm.build_ffmpeg_command("set.wav", "cover.png", "o.mp4", res="720", size_limit=False)
+    assert "-maxrate" not in cmd and "-bufsize" not in cmd
+
+
+def test_cli_no_size_limit(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(nvm, "make_video", lambda *a, **kw: seen.update(kw) or 10.0)
+    assert nvm.main(["--audio", "set.wav", "--visual", "c.png", "--out", "o.mp4", "--no-size-limit"]) == 0
+    assert seen["size_limit"] is False
 
 
 @pytest.mark.parametrize("res,rate", [("720", "10M"), ("1080", "20M"), ("1440", "35M"), ("2160", "60M")])
@@ -118,6 +150,7 @@ def test_hardware_encode(media, tmp_path, visualizer, res, size):
     assert (video["width"], video["height"]) == size
     assert video["codec_name"] == "h264" and video["profile"] == "High"
     assert video["pix_fmt"] == "yuv420p" and video.get("color_space") == "bt709"
+    assert video.get("color_primaries") == "bt709" and video.get("color_transfer") == "bt709"
     assert video["r_frame_rate"] == "30/1"
     assert length == pytest.approx(3.0, abs=0.2)
 

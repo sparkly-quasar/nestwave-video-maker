@@ -51,6 +51,7 @@ def check_output(path, width=1920, height=1080, duration=AUDIO_SECONDS):
     assert video["codec_name"] == "h264"
     assert video["pix_fmt"] == "yuv420p"
     assert video.get("color_space") == "bt709"
+    assert video.get("color_primaries") == "bt709" and video.get("color_transfer") == "bt709"
     assert video["r_frame_rate"] == "30/1"
     assert audio["codec_name"] == "aac"
     assert int(audio["sample_rate"]) == 48000

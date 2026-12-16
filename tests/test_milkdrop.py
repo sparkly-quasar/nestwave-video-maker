@@ -202,6 +202,7 @@ def test_render_milkdrop(music, tmp_path, res, size):
     assert (video["width"], video["height"]) == size
     assert video["codec_name"] == "h264" and video["r_frame_rate"] == "30/1"
     assert video.get("color_space") == "bt709"
+    assert video.get("color_primaries") == "bt709" and video.get("color_transfer") == "bt709"
     assert audio["codec_name"] == "aac" and int(audio["sample_rate"]) == 48000
     assert length == pytest.approx(6.0, abs=0.2)
     # It actually drew something: the middle frame isn't black.

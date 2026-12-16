@@ -154,8 +154,11 @@ def _framing_filter(width: int, height: int, fill: bool) -> str:
     return framing.format(w=width, h=height) + ",setsar=1"
 
 
-# Convert to BT.709 limited-range yuv420p (what YouTube expects).
-_TO_BT709 = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+# Convert to BT.709 limited-range yuv420p (what YouTube expects), and tag
+# the frames so: ffmpeg 7.1+ writes the frames' colour tags into the file
+# and ignores -color_primaries/-color_trc for frames that say "unknown".
+_TO_BT709 = ("scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+             "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
 
 
 def build_video_filter(width: int, height: int, fill: bool) -> str:
@@ -500,6 +503,14 @@ HARDWARE_ENCODER = "h264_videotoolbox"
 HARDWARE_QUALITY = 75
 # Intel Macs' VideoToolbox has no constant-quality mode, so use a bitrate.
 HARDWARE_BITRATES = {"720": "10M", "1080": "20M", "1440": "35M", "2160": "60M"}
+# Constant quality spends whatever a scene needs, and busy Milkdrop presets
+# (fine grain that changes every frame) need 60-90 Mbit/s at 720p: a third
+# of one 1:41 set made 70% of its 14.6 GB. By default a peak bitrate caps
+# those scenes; calmer ones stay under it. At 720p the cap took that set
+# from 14.6 to 5.6 GB, and the grain is only a little softer.
+# YouTube recommends uploads of 5, 8, 16 and 35-45 Mbit/s for these sizes,
+# so the caps leave about twice that. Mbit/s; the buffer is two seconds.
+SIZE_LIMITS = {"720": 15, "1080": 25, "1440": 40, "2160": 80}
 
 
 def normalize_encoder(encoder) -> str:
@@ -509,19 +520,32 @@ def normalize_encoder(encoder) -> str:
     return encoder
 
 
+def size_limit_args(res_key: str) -> list:
+    """Peak-bitrate options that keep busy scenes from bloating the file."""
+    rate = SIZE_LIMITS[res_key]
+    return ["-maxrate", "{}M".format(rate), "-bufsize", "{}M".format(2 * rate)]
+
+
 def video_codec_args(encoder: str, res_key: str, still_image: bool = False,
-                     apple_silicon: bool = True) -> list:
-    """ffmpeg video encoder options for "hardware" or "x264". Pure."""
+                     apple_silicon: bool = True, size_limit: bool = True) -> list:
+    """ffmpeg video encoder options for "hardware" or "x264". Pure.
+
+    `size_limit` caps the peak bitrate (see SIZE_LIMITS). Intel Macs'
+    hardware encoder already runs at a fixed bitrate, so it is unaffected."""
     if encoder == "hardware":
         args = ["-c:v", HARDWARE_ENCODER, "-profile:v", "high"]
         if apple_silicon:
             args += ["-q:v", str(HARDWARE_QUALITY)]
+            if size_limit:
+                args += size_limit_args(res_key)
         else:
             args += ["-b:v", HARDWARE_BITRATES[res_key]]
         return args
     args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
     if still_image:
         args += ["-tune", "stillimage"]
+    if size_limit:
+        args += size_limit_args(res_key)
     return args
 
 
@@ -539,6 +563,7 @@ def build_ffmpeg_command(
     preview_start: float = 0.0,
     encoder: str = "x264",
     apple_silicon: bool = True,
+    size_limit: bool = True,
 ) -> list:
     """Build the ffmpeg argument list. Pure: touches no files.
 
@@ -589,7 +614,7 @@ def build_ffmpeg_command(
         cmd += ["-map", "[vout]", "-map", "{}:a:0".format(a), "-map_metadata", str(a)]
     if encoder not in ("hardware", "x264"):
         raise ValueError("Resolve the encoder first: {!r}".format(encoder))
-    cmd += video_codec_args(encoder, key, kind == "image" and style is None, apple_silicon)
+    cmd += video_codec_args(encoder, key, kind == "image" and style is None, apple_silicon, size_limit)
     cmd += [
         "-pix_fmt", "yuv420p",
         "-colorspace", "bt709",
@@ -1091,6 +1116,7 @@ def make_video(
     on_encoder=None,
     skip_slow=False,
     on_status=None,
+    size_limit=True,
 ) -> float:
     """Render the video. Writes to <out>.part and renames on success, so a
     cancelled or failed render never leaves a partial file (or clobbers an
@@ -1104,7 +1130,10 @@ def make_video(
     which encoder is in use.
 
     `skip_slow` leaves out presets too slow to draw in real time (Milkdrop
-    only); `on_status(text)` reports that check's progress."""
+    only); `on_status(text)` reports that check's progress.
+
+    `size_limit` caps the bitrate of busy scenes (see SIZE_LIMITS); turn it
+    off for the largest, highest-quality file."""
     ffmpeg, ffprobe = require_ffmpeg()
     style = normalize_visualizer(visualizer)
     encoder = resolve_encoder(encoder, ffmpeg)
@@ -1142,7 +1171,8 @@ def make_video(
     def command(enc):
         return build_ffmpeg_command(audio, visual, part, res, fill, preview, ffmpeg=ffmpeg,
                                     visualizer=style, preview_seconds=preview_seconds,
-                                    preview_start=start, encoder=enc, apple_silicon=apple_silicon)
+                                    preview_start=start, encoder=enc, apple_silicon=apple_silicon,
+                                    size_limit=size_limit)
 
     lock = lock_partial_file(part, out)  # before the finally below, which deletes `part`
     producer = playlist = None
@@ -1503,6 +1533,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--encoder", default="auto", choices=list(ENCODERS),
                         help="hardware = the Mac's video encoder (fast), x264 = CPU (smaller files); "
                         "auto picks hardware when available (default)")
+    parser.add_argument("--no-size-limit", action="store_true",
+                        help="don't cap the bitrate of busy scenes: the best quality, but "
+                        "files can be several times bigger")
     parser.add_argument("--fill", action="store_true",
                         help="crop to fill the frame instead of fitting with black bars")
     parser.add_argument("--preview", action="store_true",
@@ -1580,7 +1613,7 @@ def run_cli(argv) -> int:
                    preview_seconds=args.preview_length, preview_start=preview_start,
                    presets_dir=args.presets, preset_seconds=args.preset_seconds,
                    shuffle=not args.no_shuffle, encoder=args.encoder,
-                   skip_slow=args.skip_slow_presets,
+                   skip_slow=args.skip_slow_presets, size_limit=not args.no_size_limit,
                    on_status=lambda text: sys.stderr.write(text + "\r"),
                    on_encoder=lambda name: sys.stderr.write("Encoder: {}\n".format(
                        "Mac hardware (VideoToolbox)" if name == "hardware" else "x264")))
@@ -1635,6 +1668,7 @@ class App:
             value="{:g}".format(self.settings.get("milkdrop_preset_seconds", DEFAULT_PRESET_SECONDS)))
         self.shuffle = tk.BooleanVar(value=self.settings.get("milkdrop_shuffle", True))
         self.skip_slow = tk.BooleanVar(value=self.settings.get("milkdrop_skip_slow", False))
+        self.size_limit = tk.BooleanVar(value=self.settings.get("size_limit", True))
         ffmpeg = find_tool("ffmpeg")
         self.hardware_ok = bool(ffmpeg) and has_hardware_encoder(ffmpeg)
         saved = self.settings.get("encoder", "hardware")
@@ -1728,6 +1762,8 @@ class App:
             ttk.Label(res_row, text="Encoder").pack(side="left", padx=(16, 6))
             ttk.Combobox(res_row, textvariable=self.encoder, values=list(ENCODER_LABELS),
                          state="readonly", width=26).pack(side="left")
+        ttk.Checkbutton(res_row, text="Limit file size", variable=self.size_limit).pack(
+            side="left", padx=(14, 0))
 
         ttk.Label(frame, text="Framing").grid(row=8, column=0, sticky="w", pady=4)
         framing = ttk.Frame(frame)
@@ -1906,8 +1942,12 @@ class App:
 
         res = RES_LABELS.get(self.res.get(), DEFAULT_RES)
         encoder = ENCODER_LABELS.get(self.encoder.get(), "hardware") if self.hardware_ok else "x264"
-        if self.settings.get("encoder") != encoder and self.hardware_ok:
-            self.settings["encoder"] = encoder
+        size_limit = bool(self.size_limit.get())
+        if (self.settings.get("encoder") != encoder and self.hardware_ok) or \
+                self.settings.get("size_limit", True) != size_limit:
+            if self.hardware_ok:
+                self.settings["encoder"] = encoder
+            self.settings["size_limit"] = size_limit
             save_settings(self.settings)
         self.encoder_used = encoder
         self.cancel_event = threading.Event()
@@ -1919,7 +1959,7 @@ class App:
         self.worker = threading.Thread(
             target=self._work,
             args=(audio, visual, out, res, self.fill.get(), preview, visualizer, preview_len, preview_start,
-                  dict(milkdrop or {}, encoder=encoder)),
+                  dict(milkdrop or {}, encoder=encoder, size_limit=size_limit)),
             daemon=True)
         self.worker.start()
 

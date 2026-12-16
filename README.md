@@ -68,7 +68,7 @@ python3 nestwave_video_maker.py
 1. **Audio (DJ set):** wav, flac, mp3, aiff or m4a.
 2. **Image or video:** png, jpg, webp, or mp4, mov, webm, gif. Videos loop for the whole set.
 3. **Visualizer:** *None* uses only the image or video. Choose a style to draw a visualizer instead; any image or video you picked becomes its background. With **Milkdrop**, also pick a presets folder (blank = the built-in presets), how long each preset plays, and whether to shuffle.
-4. **Save as**, **Resolution**, **Encoder** (Macs only: *Fast* or *Standard*) and **Framing** (Fit or Fill).
+4. **Save as**, **Resolution**, **Encoder** (Macs only: *Fast* or *Standard*), **Limit file size** (on by default; see [Output settings](#output-settings)) and **Framing** (Fit or Fill).
 5. **Preview** renders 15–30 seconds, by default from the middle of the set, and opens the result. Type a time such as `47:30` in *Preview from* to choose the section.
 6. **Make video** renders the whole set.
 
@@ -119,6 +119,7 @@ python3 nestwave_video_maker.py --audio set.wav --visualizer milkdrop --presets 
 | `--res` | `720`, `1080` (default), `1440`, `2160` |
 | `--skip-slow-presets` | Milkdrop: leave out presets too heavy to draw in real time |
 | `--encoder` | `auto` (default: the Mac hardware encoder when available), `hardware` or `x264` |
+| `--no-size-limit` | Don't cap the bitrate of busy scenes (best quality, much bigger files) |
 | `--fill` | crop to fill instead of black bars |
 | `--preview` | render a short preview only |
 | `--preview-length` | 15–30 seconds (default 20) |
@@ -195,7 +196,17 @@ H.264, yuv420p, tagged BT.709, 30 fps, from one of two encoders:
   It's the only choice on Windows and Linux and gives files about 25% smaller.
 
 The two scored the same in a quality test (VMAF 99.2 and 99.1 against a lossless original), and YouTube
-re-encodes every upload anyway. Audio is AAC-LC 384 kbit/s, 48 kHz stereo. AAC-LC 384 kbit/s, 48 kHz stereo. `+faststart`, so playback can start before the file
+re-encodes every upload anyway.
+
+**Limit file size** (on by default) caps the peak bitrate at 15, 25, 40 and 80 Mbit/s for 720p, 1080p,
+1440p and 4K, about twice what YouTube recommends for uploads. Both encoders work at constant quality,
+which spends whatever a scene needs, and some Milkdrop presets (fine grain that changes every frame)
+need 60–90 Mbit/s at 720p. In one 1:41 set, those scenes filled a third of the running time but 70% of
+a 14.6 GB file. With the cap, calm scenes are unchanged and the grain in busy ones is a little softer;
+re-encoded with the 720p cap, that set came to 5.6 GB, 61% smaller. Turn it off for the largest, highest-quality file. (Intel Macs' hardware encoder already
+uses a fixed bitrate, so the setting doesn't change it.)
+
+Audio is AAC-LC 384 kbit/s, 48 kHz stereo. `+faststart`, so playback can start before the file
 has fully downloaded. The video ends exactly when the audio ends. Tags from the audio file, such as the
 title, are copied over.
 
