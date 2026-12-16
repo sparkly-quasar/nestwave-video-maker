@@ -1,0 +1,152 @@
+diff --git a/src/api/include/projectM-4/render_opengl.h b/src/api/include/projectM-4/render_opengl.h
+index 0a061f7..acd7246 100644
+--- a/src/api/include/projectM-4/render_opengl.h
++++ b/src/api/include/projectM-4/render_opengl.h
+@@ -41,6 +41,20 @@ extern "C" {
+  */
+ PROJECTM_EXPORT void projectm_opengl_render_frame(projectm_handle instance);
+ 
++/**
++ * @brief Renders a single frame into the given framebuffer object instead of the default framebuffer.
++ * @param instance The projectM instance handle.
++ * @param framebuffer_object_id OpenGL framebuffer object to draw the final image into.
++ */
++PROJECTM_EXPORT void projectm_opengl_render_frame_fbo(projectm_handle instance, uint32_t framebuffer_object_id);
++
++/**
++ * @brief Sets the time of the next rendered frames, for offline (non-realtime) rendering.
++ * @param instance The projectM instance handle.
++ * @param seconds_since_first_frame Time in seconds; a negative value returns to the wall clock.
++ */
++PROJECTM_EXPORT void projectm_set_frame_time(projectm_handle instance, double seconds_since_first_frame);
++
+ #ifdef __cplusplus
+ } // extern "C"
+ #endif
+diff --git a/src/libprojectM/ProjectM.cpp b/src/libprojectM/ProjectM.cpp
+index 88fa014..a210105 100644
+--- a/src/libprojectM/ProjectM.cpp
++++ b/src/libprojectM/ProjectM.cpp
+@@ -99,6 +99,7 @@ void ProjectM::RenderFrame()
+     }
+ 
+     // Update FPS and other timer values.
++    m_timeKeeper->SetFrameTime(m_frameTime);
+     m_timeKeeper->UpdateTimers();
+ 
+     // Update and retrieve audio data
+@@ -167,7 +168,7 @@ void ProjectM::RenderFrame()
+     m_activePreset->RenderFrame(audioData, renderContext);
+ 
+     // ToDo: Allow external apps to provide a custom target framebuffer.
+-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_targetFramebuffer);
+     glViewport(0, 0, renderContext.viewportSizeX, renderContext.viewportSizeY);
+ 
+ #ifdef USE_GLES
+diff --git a/src/libprojectM/ProjectM.hpp b/src/libprojectM/ProjectM.hpp
+index b84e293..9d423d1 100644
+--- a/src/libprojectM/ProjectM.hpp
++++ b/src/libprojectM/ProjectM.hpp
+@@ -103,6 +103,18 @@ public:
+ 
+     void RenderFrame();
+ 
++    /// Offline rendering: fixed frame time (seconds since start); negative = wall clock.
++    void SetFrameTime(double seconds)
++    {
++        m_frameTime = seconds;
++    }
++
++    /// Framebuffer the final image is drawn into (0 = the default framebuffer).
++    void SetTargetFramebuffer(uint32_t framebufferId)
++    {
++        m_targetFramebuffer = framebufferId;
++    }
++
+     void SetBeatSensitivity(float sensitivity);
+ 
+     auto GetBeatSensitivity() const -> float;
+@@ -203,6 +215,8 @@ private:
+ 
+     /** Timing information */
+     int m_frameCount{0}; //!< Rendered frame count since start
++    double m_frameTime{-1.0}; //!< Caller-supplied frame time, or negative for wall clock.
++    uint32_t m_targetFramebuffer{0}; //!< Final output framebuffer.
+ 
+     bool m_presetLocked{false};         //!< If true, the preset change event will not be sent.
+     bool m_presetChangeNotified{false}; //!< Stores whether the user has been notified that projectM wants to switch the preset.
+diff --git a/src/libprojectM/ProjectMCWrapper.cpp b/src/libprojectM/ProjectMCWrapper.cpp
+index d58f123..a0eb701 100644
+--- a/src/libprojectM/ProjectMCWrapper.cpp
++++ b/src/libprojectM/ProjectMCWrapper.cpp
+@@ -171,6 +171,19 @@ void projectm_opengl_render_frame(projectm_handle instance)
+     projectMInstance->RenderFrame();
+ }
+ 
++void projectm_opengl_render_frame_fbo(projectm_handle instance, uint32_t framebuffer_object_id)
++{
++    auto projectMInstance = handle_to_instance(instance);
++    projectMInstance->SetTargetFramebuffer(framebuffer_object_id);
++    projectMInstance->RenderFrame();
++}
++
++void projectm_set_frame_time(projectm_handle instance, double seconds_since_first_frame)
++{
++    auto projectMInstance = handle_to_instance(instance);
++    projectMInstance->SetFrameTime(seconds_since_first_frame);
++}
++
+ void projectm_set_beat_sensitivity(projectm_handle instance, float sensitivity)
+ {
+     auto projectMInstance = handle_to_instance(instance);
+diff --git a/src/libprojectM/TimeKeeper.cpp b/src/libprojectM/TimeKeeper.cpp
+index 612b0ab..f4ae698 100644
+--- a/src/libprojectM/TimeKeeper.cpp
++++ b/src/libprojectM/TimeKeeper.cpp
+@@ -16,9 +16,16 @@ TimeKeeper::TimeKeeper(double presetDuration, double smoothDuration, double hard
+ 
+ void TimeKeeper::UpdateTimers()
+ {
+-    auto currentTime = std::chrono::high_resolution_clock::now();
+-
+-    double currentFrameTime = std::chrono::duration<double>(currentTime - m_startTime).count();
++    double currentFrameTime;
++    if (m_userFrameTime >= 0.0)
++    {
++        currentFrameTime = m_userFrameTime;
++    }
++    else
++    {
++        auto currentTime = std::chrono::high_resolution_clock::now();
++        currentFrameTime = std::chrono::duration<double>(currentTime - m_startTime).count();
++    }
+     m_secondsSinceLastFrame = currentFrameTime - m_currentTime;
+     m_currentTime = currentFrameTime;
+     m_presetFrameA++;
+diff --git a/src/libprojectM/TimeKeeper.hpp b/src/libprojectM/TimeKeeper.hpp
+index 23d17df..f3e1643 100644
+--- a/src/libprojectM/TimeKeeper.hpp
++++ b/src/libprojectM/TimeKeeper.hpp
+@@ -27,6 +27,13 @@ public:
+ 
+     double GetRunningTime();
+ 
++    /// Use this time (seconds since start) for the next frames instead of the wall clock.
++    /// A negative value goes back to the wall clock. Used for offline (non-realtime) rendering.
++    inline void SetFrameTime(double seconds)
++    {
++        m_userFrameTime = seconds;
++    }
++
+     double PresetProgressA();
+ 
+     double PresetProgressB();
+@@ -104,6 +111,7 @@ private:
+     double m_hardCutDuration{};
+ 
+     double m_currentTime{};
++    double m_userFrameTime{-1.0};
+     double m_presetTimeA{};
+     double m_presetTimeB{};
+ 
