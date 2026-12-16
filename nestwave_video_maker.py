@@ -38,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover - depends on the Python build
     tk = None
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 APP_NAME = "Nestwave Video Maker"
 
 AUDIO_EXTS = (".wav", ".flac", ".mp3", ".aiff", ".aif", ".m4a")
