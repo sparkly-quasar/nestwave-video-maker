@@ -200,15 +200,17 @@ switching `gh` accounts globally.
 
 ## Roadmap
 
-- **Milkdrop visualizer (optional).** Real Milkdrop presets rendered offline with
-  [butterchurn](https://github.com/jberg/butterchurn) in headless Chrome (or
-  [projectM](https://github.com/projectM-visualizer/projectm)), streamed into the same ffmpeg encode.
-  A prototype renders 720p at about 2× real time on Apple silicon. It would be an opt-in extra that
-  needs Node.js and Chrome, so the core app stays stdlib + ffmpeg. It could also load your own `.milk`
-  presets, including ones made or mashed up in
-  [MilkDrop3](https://github.com/milkdrop2077/MilkDrop3). MilkDrop3 itself is a Windows DirectX 9
-  live player with no offline export, so it can't render a set to video directly, and its `.milk2`
-  double presets only work in MilkDrop3.
+- **Milkdrop visualizer (optional).** Real Milkdrop presets rendered offline and streamed into the same
+  ffmpeg encode, as an opt-in extra so the core app stays stdlib + ffmpeg. Candidate engines:
+  [projectM 4](https://github.com/projectM-visualizer/projectm) (native C++, LGPL) and
+  [butterchurn](https://github.com/jberg/butterchurn) (WebGL in headless Chrome; a prototype renders 720p
+  at about 2× real time on Apple silicon). Presets would load from a folder you choose; none are bundled.
+  - **MilkDrop3 presets:** [MilkDrop3](https://github.com/milkdrop2077/MilkDrop3) is a closed-source
+    Windows live player. Its repo holds only an old alpha of the code, and its presets ship inside the
+    Windows installer. Classic `.milk` presets from it should mostly work in projectM. Presets that use
+    MilkDrop3's extensions (16 waves or shapes, q1–q64, extended ranges) would need those features added
+    to projectM. `.milk2` double presets are MilkDrop3-only, and their format isn't public. projectM
+    already has MilkDrop3's seven new waveform modes, contributed with the author's permission.
 - Visualizer colour themes and placement (for example, bars along the bottom of the cover art)
 - Track list overlay from a `.cue` file
 - Chapters in the YouTube description from the `.cue` file
