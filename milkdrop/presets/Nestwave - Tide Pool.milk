@@ -1,0 +1,91 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=2
+PSVERSION_WARP=2
+PSVERSION_COMP=2
+[preset00]
+fRating=4.000000
+fGammaAdj=1.000
+fVideoEchoZoom=1.000
+fVideoEchoAlpha=0.000
+nVideoEchoOrientation=0
+bModWaveAlphaByVolume=0
+bMaximizeWaveColor=1
+bDarkenCenter=0
+bRedBlueStereo=0
+bBrighten=0
+bDarken=0
+bSolarize=0
+bInvert=0
+fModWaveAlphaStart=0.750
+fModWaveAlphaEnd=0.950
+fWarpAnimSpeed=1.000
+fZoomExponent=1.00000
+fShader=0.000
+sx=1.00000
+sy=1.00000
+ob_size=0.010
+ob_r=0.000
+ob_g=0.000
+ob_b=0.000
+ob_a=0.000
+ib_size=0.010
+ib_r=0.000
+ib_g=0.000
+ib_b=0.000
+ib_a=0.000
+nMotionVectorsX=12.000
+nMotionVectorsY=9.000
+mv_dx=0.000
+mv_dy=0.000
+mv_l=0.900
+mv_r=1.000
+mv_g=1.000
+mv_b=1.000
+mv_a=0.000
+fDecay=0.970
+nWaveMode=0
+bAdditiveWaves=1
+bWaveDots=0
+bWaveThick=1
+bTexWrap=0
+fWaveAlpha=0.900
+fWaveScale=1.300
+fWaveSmoothing=0.600
+fWaveParam=0.000
+fWarpScale=1.000
+zoom=1.02000
+rot=0.00000
+cx=0.500
+cy=0.500
+dx=0.00000
+dy=0.00000
+warp=0.25000
+wave_r=0.400
+wave_g=0.900
+wave_b=1.000
+wave_x=0.500
+wave_y=0.500
+per_frame_1=wave_r = 0.45 + 0.45*sin(time*0.61);
+per_frame_2=wave_g = 0.65 + 0.35*sin(time*0.83 + 1.7);
+per_frame_3=wave_b = 0.85 + 0.15*sin(time*0.47 + 3.1);
+per_frame_4=zoom = 1.008 + 0.035*min(bass_att, 2);
+per_frame_5=rot = 0.015*sin(time*0.21) + 0.02*(min(treb_att, 2) - 1);
+per_pixel_1=zoom = zoom + 0.015*sin(rad*14 - time*2.2)*rad;
+per_pixel_2=rot = rot + 0.03*(1 - rad)*sin(time*0.33);
+warp_1=`shader_body
+warp_2=`{
+warp_3=`    float2 d = texsize.zw * 1.5;
+warp_4=`    ret = tex2D(sampler_main, uv).xyz * 0.6;
+warp_5=`    ret += tex2D(sampler_main, uv + float2(d.x, 0)).xyz * 0.1;
+warp_6=`    ret += tex2D(sampler_main, uv - float2(d.x, 0)).xyz * 0.1;
+warp_7=`    ret += tex2D(sampler_main, uv + float2(0, d.y)).xyz * 0.1;
+warp_8=`    ret += tex2D(sampler_main, uv - float2(0, d.y)).xyz * 0.1;
+warp_9=`    ret -= 0.005;
+warp_10=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`    float3 c = tex2D(sampler_main, uv).xyz;
+comp_4=`    float r = length(uv - 0.5);
+comp_5=`    float3 tint = float3(0.30, 0.18, 0.70) + 0.15 * float3(sin(time * 0.30), sin(time * 0.37 + 2.0), sin(time * 0.23 + 4.0));
+comp_6=`    ret = c * 1.3 + tint * 0.18 * saturate(1.0 - r * 1.6);
+comp_7=`}

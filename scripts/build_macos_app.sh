@@ -4,8 +4,13 @@
 #   scripts/build_macos_app.sh            # -> dist/Nestwave Video Maker.app
 #   PYTHON=/path/to/python3 scripts/build_macos_app.sh
 #
-# PyInstaller is only needed to build. The app bundles its own Python and Tk;
-# ffmpeg is NOT bundled: the app finds it on PATH or in Homebrew/MacPorts.
+# PyInstaller is only needed to build. The app bundles its own Python and Tk,
+# and the pm_render helper (libprojectM, for the Milkdrop visualizer) with the
+# built-in presets. ffmpeg is NOT bundled: the app finds it on PATH or in
+# Homebrew/MacPorts.
+#
+# Building pm_render needs cmake and ninja (brew install cmake ninja). To build
+# without Milkdrop: NESTWAVE_SKIP_MILKDROP=1 scripts/build_macos_app.sh
 set -euo pipefail
 
 if [[ "$(uname)" != "Darwin" ]]; then
@@ -69,8 +74,26 @@ if [[ ! -f "$ICON" ]]; then
   iconutil -c icns "$ICONSET" -o "$ICON"
 fi
 
+MILKDROP_ARGS=()
+if [[ -z "${NESTWAVE_SKIP_MILKDROP:-}" ]]; then
+  "$ROOT/milkdrop/build.sh"
+  PM="$ROOT/build/projectm"
+  mkdir -p "$BUILD/licenses"
+  cp "$PM/src/COPYING" "$BUILD/licenses/projectM-COPYING.txt"
+  cp "$PM/src/LICENSE.txt" "$BUILD/licenses/projectM-LGPL-2.1.txt"
+  cp "$ROOT/LICENSE" "$BUILD/licenses/Nestwave-Video-Maker-LICENSE.txt"
+  MILKDROP_ARGS=(
+    --add-binary "$PM/pm_render:."
+    --add-data "$ROOT/milkdrop/presets:milkdrop-presets"
+    --add-data "$BUILD/licenses:licenses"
+  )
+else
+  echo "Skipping the Milkdrop visualizer (NESTWAVE_SKIP_MILKDROP is set)."
+fi
+
 "$VENV/bin/pyinstaller" \
   --noconfirm --clean --windowed --log-level WARN \
+  ${MILKDROP_ARGS[@]+"${MILKDROP_ARGS[@]}"} \
   --name "$APP_NAME" \
   --icon "$ICON" \
   --osx-bundle-identifier "local.nestwave.videomaker" \

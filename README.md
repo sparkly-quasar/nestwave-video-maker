@@ -1,13 +1,14 @@
 # Nestwave Video Maker
 
 Turn a recorded DJ set into a YouTube-ready 16:9 MP4. Pick the audio, then
-either an image or a looping video, or one of three audio visualizers, which
-can also be laid over your image or video.
+either an image or a looping video, or an audio visualizer (three ffmpeg styles,
+or real Milkdrop presets), which can also be laid over your image or video.
 
 - Small desktop app (Tkinter) plus a command-line mode
 - One Python file, standard library only; the encoding is done by [ffmpeg](https://ffmpeg.org)
-- 1080p, 1440p or 2160p (4K); **Fit** (black bars) or **Fill** (crop)
+- 720p, 1080p, 1440p or 2160p (4K); **Fit** (black bars) or **Fill** (crop)
 - Three built-in visualizers: classic LED bars + oscilloscope, constant-Q spectrum, mirrored scope
+- **Milkdrop** visualizer (macOS): classic `.milk` presets rendered with [projectM](https://github.com/projectM-visualizer/projectm), changing on a timer
 - **Preview** 15–30 seconds from any point in the set before committing to a full render
 - Progress bar with time left; **Cancel** deletes the partial file
 - Can be built into a double-clickable macOS app
@@ -66,7 +67,7 @@ python3 nestwave_video_maker.py
 
 1. **Audio (DJ set):** wav, flac, mp3, aiff or m4a.
 2. **Image or video:** png, jpg, webp, or mp4, mov, webm, gif. Videos loop for the whole set.
-3. **Visualizer:** *None* uses only the image or video. Choose a style to draw a visualizer instead; any image or video you picked becomes its background.
+3. **Visualizer:** *None* uses only the image or video. Choose a style to draw a visualizer instead; any image or video you picked becomes its background. With **Milkdrop**, also pick a presets folder (blank = the built-in presets), how long each preset plays, and whether to shuffle.
 4. **Save as**, **Resolution** and **Framing** (Fit or Fill).
 5. **Preview** renders 15–30 seconds, by default from the middle of the set, and opens the result. Type a time such as `47:30` in *Preview from* to choose the section.
 6. **Make video** renders the whole set.
@@ -78,8 +79,9 @@ scripts/build_macos_app.sh
 open "dist/Nestwave Video Maker.app"
 ```
 
-The script uses [PyInstaller](https://pyinstaller.org) at build time only. The resulting app bundles its own
-Python and Tk, but still uses the ffmpeg you installed (it looks in Homebrew and MacPorts locations
+The script uses [PyInstaller](https://pyinstaller.org) at build time only, and builds the Milkdrop helper
+(needs `brew install cmake ninja`; set `NESTWAVE_SKIP_MILKDROP=1` to build without it). The resulting app
+bundles its own Python and Tk, but still uses the ffmpeg you installed (it looks in Homebrew and MacPorts locations
 even when it's launched from Finder). Drag it to `/Applications`. The app is ad-hoc signed, not
 notarized. A Mac that didn't build it will block the first launch: right-click the app and choose
 **Open**.
@@ -99,15 +101,22 @@ python3 nestwave_video_maker.py --audio set.wav --visual cover.png --visualizer 
 # 30-second preview of the spectrum visualizer, starting 1 hour in
 python3 nestwave_video_maker.py --audio set.wav --visualizer spectrum --out preview.mp4 \
     --preview --preview-length 30 --preview-start 1:00:00
+
+# Milkdrop at 720p with your own presets, a new one every minute
+python3 nestwave_video_maker.py --audio set.wav --visualizer milkdrop --presets ~/Milkdrop/presets \
+    --preset-seconds 60 --res 720 --out set.mp4
 ```
 
 | Option | Meaning |
 |---|---|
 | `--audio` | the recorded set |
 | `--visual` | image or video; optional background when `--visualizer` is set |
-| `--visualizer` | `bars`, `spectrum` or `scope` |
+| `--visualizer` | `bars`, `spectrum`, `scope` or `milkdrop` |
+| `--presets` | milkdrop: folder of `.milk` presets, searched recursively (default: the built-in ones) |
+| `--preset-seconds` | milkdrop: how long each preset plays (default 30) |
+| `--no-shuffle` | milkdrop: alphabetical order instead of shuffled |
 | `--out` | output `.mp4` |
-| `--res` | `1080` (default), `1440`, `2160` |
+| `--res` | `720`, `1080` (default), `1440`, `2160` |
 | `--fill` | crop to fill instead of black bars |
 | `--preview` | render a short preview only |
 | `--preview-length` | 15–30 seconds (default 20) |
@@ -143,6 +152,27 @@ All three are built only from ffmpeg's own filters, so they need nothing beyond 
 
 When you pick a background image or video, the visualizer is screen-blended over it: black lets the
 background show through, and bright parts glow on top.
+
+### Milkdrop
+
+The Milkdrop style plays classic [MilkDrop](https://en.wikipedia.org/wiki/MilkDrop) `.milk` presets,
+rendered offline by [projectM](https://github.com/projectM-visualizer/projectm) 4.1.8 in a small helper,
+`pm_render`, and piped frame by frame into the same ffmpeg encode. It's macOS-only for now: the helper
+ships inside the Mac app, and from source you build it with `milkdrop/build.sh` (see
+[milkdrop/README.md](milkdrop/README.md)).
+
+- **Presets:** four original *Nestwave* presets are built in. For many more, choose a folder of `.milk`
+  files, such as the [Cream of the Crop](https://github.com/projectM-visualizer/presets-cream-of-the-crop)
+  pack (about 9,800 presets) or the presets from a MilkDrop install. Presets belong to their authors,
+  so the app doesn't bundle them.
+- **Timing:** presets change every 15 s–5 min with a 2.5-second blend, in shuffled or alphabetical order.
+  Presets are scheduled on the set's own clock, so a preview from 45:00 shows the preset the full
+  render will show at 45:00. A preset that fails to load is skipped.
+- **MilkDrop3:** classic `.milk` presets from MilkDrop3 usually work. Presets that rely on MilkDrop3's
+  extensions (16 waves or shapes, q1–q64) may look different, and `.milk2` double presets aren't
+  supported. See the roadmap.
+- **Speed:** on an M1, about 1.3× real time at 720p and about real time at 1080p. Larger outputs are
+  rendered at 1080p and upscaled.
 
 ## Output settings
 
@@ -184,7 +214,9 @@ python3 -m venv .venv
 ```
 
 `tests/test_command.py` covers the pure command-building functions; `tests/test_integration.py`
-renders short clips with ffmpeg and checks them with ffprobe (skipped if ffmpeg isn't installed).
+renders short clips with ffmpeg and checks them with ffprobe (skipped if ffmpeg isn't installed);
+`tests/test_milkdrop.py` covers the Milkdrop pipeline (its renders are skipped until you run
+`milkdrop/build.sh`).
 
 ## Releasing
 
@@ -200,21 +232,22 @@ switching `gh` accounts globally.
 
 ## Roadmap
 
-- **Milkdrop visualizer (optional).** Real Milkdrop presets rendered offline and streamed into the same
-  ffmpeg encode, as an opt-in extra so the core app stays stdlib + ffmpeg. Candidate engines:
-  [projectM 4](https://github.com/projectM-visualizer/projectm) (native C++, LGPL) and
-  [butterchurn](https://github.com/jberg/butterchurn) (WebGL in headless Chrome; a prototype renders 720p
-  at about 2× real time on Apple silicon). Presets would load from a folder you choose; none are bundled.
-  - **MilkDrop3 presets:** [MilkDrop3](https://github.com/milkdrop2077/MilkDrop3) is a closed-source
-    Windows live player. Its repo holds only an old alpha of the code, and its presets ship inside the
-    Windows installer. Classic `.milk` presets from it should mostly work in projectM. Presets that use
-    MilkDrop3's extensions (16 waves or shapes, q1–q64, extended ranges) would need those features added
-    to projectM. `.milk2` double presets are MilkDrop3-only, and their format isn't public. projectM
-    already has MilkDrop3's seven new waveform modes, contributed with the author's permission.
+- **MilkDrop3 preset extensions:** [MilkDrop3](https://github.com/milkdrop2077/MilkDrop3) is a
+  closed-source Windows live player (its repo holds only an old alpha of the code). Presets that use its
+  extensions (16 waves or shapes, q1–q64, extended ranges) need those features added to projectM, and its
+  `.milk2` double presets use a format that isn't public. projectM already has MilkDrop3's seven new
+  waveform modes, contributed with the author's permission.
+- Milkdrop on Windows and Linux (`pm_render` uses macOS's CGL for its offscreen OpenGL context)
 - Visualizer colour themes and placement (for example, bars along the bottom of the cover art)
 - Track list overlay from a `.cue` file
 - Chapters in the YouTube description from the `.cue` file
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The built-in Nestwave presets are MIT too.
+
+The Mac app also contains `pm_render`, which is statically linked with
+[libprojectM](https://github.com/projectM-visualizer/projectm), licensed under the
+[LGPL 2.1](https://github.com/projectM-visualizer/projectm/blob/master/LICENSE.txt). Its licence text is in
+the app at `Contents/Resources/licenses`. To relink `pm_render` against a modified libprojectM, use
+[milkdrop/build.sh](milkdrop/build.sh) and the source in [milkdrop/](milkdrop).

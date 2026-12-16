@@ -8,6 +8,8 @@ YouTube-ready 16:9 MP4.
     python3 nestwave_video_maker.py --audio set.wav --visual cover.png --out set.mp4
 
 Standard library only (plus tkinter for the GUI). Needs ffmpeg and ffprobe.
+The optional Milkdrop visualizer also needs the pm_render helper (macOS; it
+ships inside the Mac app, or build it with milkdrop/build.sh).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import hashlib
 import json
 import os
 import queue
+import random
 import re
 import shutil
 import subprocess
@@ -24,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 try:
     import tkinter as tk
@@ -38,7 +42,12 @@ AUDIO_EXTS = (".wav", ".flac", ".mp3", ".aiff", ".aif", ".m4a")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 VIDEO_EXTS = (".mp4", ".mov", ".webm", ".gif")
 
-RESOLUTIONS = {"1080": (1920, 1080), "1440": (2560, 1440), "2160": (3840, 2160)}
+RESOLUTIONS = {
+    "720": (1280, 720),
+    "1080": (1920, 1080),
+    "1440": (2560, 1440),
+    "2160": (3840, 2160),
+}
 DEFAULT_RES = "1080"
 FPS = 30
 DEFAULT_PREVIEW_SECONDS = 20
@@ -228,24 +237,97 @@ VISUALIZERS = {
 }
 
 
+# Milkdrop presets, rendered by the pm_render helper (libprojectM) and piped
+# into ffmpeg as raw frames. Not an ffmpeg filter, so it has no graph function.
+MILKDROP = "milkdrop"
+ALL_VISUALIZERS = dict(VISUALIZERS)
+ALL_VISUALIZERS[MILKDROP] = ("Milkdrop (projectM presets)", None)
+MILKDROP_MAX_SIZE = (1920, 1080)  # rendered at most at 1080p, then upscaled
+DEFAULT_PRESET_SECONDS = 30
+PRESET_SECONDS_CHOICES = (15, 30, 60, 120, 300)
+MILKDROP_BLEND_SECONDS = 2.5
+# Per-pixel preset equations run on the CPU once per mesh point per frame;
+# 64x48 looks the same as finer meshes on smooth motion and is much faster.
+MILKDROP_MESH = (64, 48)
+PRESET_PACK_URL = "https://github.com/projectM-visualizer/presets-cream-of-the-crop"
+PM_RENDER_HINT = (
+    "The Milkdrop visualizer needs the pm_render helper, which comes with the Mac app.\n\n"
+    "Running from source on a Mac? Build it with:\n"
+    "    milkdrop/build.sh\n"
+    "(needs Xcode command-line tools, cmake and ninja: brew install cmake ninja)\n\n"
+    "Or point NESTWAVE_PM_RENDER at a pm_render you built elsewhere."
+)
+
+
 def normalize_visualizer(style):
     if style in (None, "", "none"):
         return None
-    if style not in VISUALIZERS:
+    if style not in ALL_VISUALIZERS:
         raise ValueError(
-            "Unknown visualizer {!r}. Choose one of: {}.".format(style, ", ".join(VISUALIZERS)))
+            "Unknown visualizer {!r}. Choose one of: {}.".format(style, ", ".join(ALL_VISUALIZERS)))
     return style
 
 
-def build_visualizer_graph(style, width, height, audio_input, background_input=None, fill=False):
+def milkdrop_render_size(width: int, height: int):
+    """Milkdrop is rendered at the output size up to 1080p; bigger outputs are
+    rendered at 1080p and upscaled (presets are soft anyway, and 4K would be
+    several times slower)."""
+    if height <= MILKDROP_MAX_SIZE[1]:
+        return width, height
+    return MILKDROP_MAX_SIZE
+
+
+def check_preset_seconds(seconds) -> float:
+    seconds = float(seconds)
+    if not 5 <= seconds <= 3600:
+        raise ValueError("Preset length must be between 5 seconds and 1 hour.")
+    return seconds
+
+
+def order_presets(paths, shuffle: bool = True, seed_text: str = ""):
+    """Alphabetical, or shuffled with a seed taken from `seed_text` (the audio
+    file name), so a preview and the full render of a set use the same order."""
+    ordered = sorted(paths, key=lambda p: (os.path.basename(p).lower(), p))
+    if shuffle:
+        random.Random(zlib.crc32(seed_text.encode("utf-8"))).shuffle(ordered)
+    return ordered
+
+
+def build_milkdrop_command(pm_render, ffmpeg, audio, playlist, start, duration, size,
+                           preset_seconds=DEFAULT_PRESET_SECONDS, blend=MILKDROP_BLEND_SECONDS,
+                           textures=None) -> list:
+    """pm_render argument list: raw RGBA frames of `size` on stdout. Pure."""
+    cmd = [
+        pm_render, "--ffmpeg", ffmpeg, "--audio", audio,
+        "--start", "{:.3f}".format(float(start)), "--duration", "{:.3f}".format(float(duration)),
+        "--size", "{}x{}".format(*size), "--fps", str(FPS),
+        "--switch", "{:g}".format(float(preset_seconds)), "--blend", "{:g}".format(float(blend)),
+        "--mesh", "{}x{}".format(*MILKDROP_MESH), "--playlist", playlist,
+    ]
+    if textures:
+        cmd += ["--textures", textures]
+    return cmd
+
+
+def build_visualizer_graph(style, width, height, audio_input, background_input=None, fill=False,
+                           video_input=None):
     """filter_complex for a visualizer, optionally screen-blended over a
-    framed background image/video. Output label: [vout]."""
-    # The bars' full-frame RGB blending is slow above 1080p, so draw them at
-    # 1080p and upscale. Upscaling after the YUV conversion is about twice as
-    # fast as upscaling RGB, so do that when there's no background.
-    upscale = style == "bars" and height > 1080
-    draw_w, draw_h = (1920, 1080) if upscale else (width, height)
-    graph = VISUALIZERS[style][1](audio_input, draw_w, draw_h)
+    framed background image/video. Output label: [vout].
+
+    For Milkdrop, `video_input` is the raw frames from pm_render (bottom-up
+    rows, so they are flipped)."""
+    if style == MILKDROP:
+        draw_w, draw_h = milkdrop_render_size(width, height)
+        # Blending needs planar RGB; without a background, convert straight to YUV.
+        graph = "[{}]vflip{}[viz]".format(video_input, ",format=gbrp" if background_input else "")
+    else:
+        # The bars' full-frame RGB blending is slow above 1080p, so draw them
+        # at 1080p and upscale.
+        draw_w, draw_h = (1920, 1080) if style == "bars" and height > 1080 else (width, height)
+        graph = VISUALIZERS[style][1](audio_input, draw_w, draw_h)
+    # Upscaling after the YUV conversion is about twice as fast as upscaling
+    # RGB, so do that when there's no background.
+    upscale = (draw_w, draw_h) != (width, height)
     if background_input is None:
         tail = _TO_BT709
         if upscale:
@@ -290,25 +372,35 @@ def build_ffmpeg_command(
     if progress:
         cmd += ["-nostats", "-progress", "pipe:1"]
 
+    n = 0  # next input index
+    if style == MILKDROP:  # raw frames from pm_render on stdin
+        cmd += ["-f", "rawvideo", "-pix_fmt", "rgba",
+                "-video_size", "{}x{}".format(*milkdrop_render_size(width, height)),
+                "-framerate", str(FPS), "-i", "pipe:0"]
+        n += 1
+    v = n  # index of the image/video input, if any
     if kind == "image":
         # Read the still at 1 fps so it is scaled once a second; the fps
         # filter then duplicates frames up to 30 fps, which is cheap.
         cmd += ["-loop", "1", "-framerate", "1", "-i", visual]
     elif kind == "video":
         cmd += ["-stream_loop", "-1", "-i", visual]
+    if kind:
+        n += 1
     if preview:
         preview_seconds = check_preview_length(preview_seconds)
         if preview_start:
             cmd += ["-ss", "{:.3f}".format(float(preview_start))]  # seeks the audio only
     cmd += ["-i", audio]
-    a = 1 if kind else 0  # index of the audio input
+    a = n  # index of the audio input
 
     if style is None:
         cmd += ["-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "1"]
         cmd += ["-vf", build_video_filter(width, height, fill)]
     else:
         graph = build_visualizer_graph(
-            style, width, height, "{}:a:0".format(a), "0:v:0" if kind else None, fill)
+            style, width, height, "{}:a:0".format(a), "{}:v:0".format(v) if kind else None, fill,
+            video_input="0:v:0" if style == MILKDROP else None)
         cmd += ["-filter_complex", graph]
         cmd += ["-map", "[vout]", "-map", "{}:a:0".format(a), "-map_metadata", str(a)]
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
@@ -444,6 +536,72 @@ def require_ffmpeg():
     return ffmpeg, ffprobe
 
 
+def _source_dir() -> str:
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def find_pm_render():
+    """The pm_render helper for the Milkdrop visualizer, or None."""
+    env = os.environ.get("NESTWAVE_PM_RENDER")
+    if env:
+        return env if os.path.isfile(env) and os.access(env, os.X_OK) else None
+    if sys.platform != "darwin":
+        return None
+    candidates = []
+    bundle = getattr(sys, "_MEIPASS", None)  # inside the Mac app
+    if bundle:
+        candidates.append(os.path.join(bundle, "pm_render"))
+    src = _source_dir()
+    candidates += [os.path.join(src, "pm_render"), os.path.join(src, "build", "projectm", "pm_render")]
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return shutil.which("pm_render")
+
+
+def require_pm_render() -> str:
+    path = find_pm_render()
+    if not path:
+        raise VideoMakerError(PM_RENDER_HINT)
+    return path
+
+
+def bundled_presets_dir():
+    """The presets that ship with the app (Nestwave originals, MIT), or None."""
+    candidates = []
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        candidates.append(os.path.join(bundle, "milkdrop-presets"))
+    candidates.append(os.path.join(_source_dir(), "milkdrop", "presets"))
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    return None
+
+
+def find_presets(folder: str):
+    """All .milk presets under `folder` (searched recursively). Returns
+    (paths, number of MilkDrop3 .milk2 files skipped)."""
+    if not folder or not os.path.isdir(folder):
+        raise VideoMakerError("Presets folder not found: {}".format(folder))
+    found, skipped = [], 0
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in files:
+            low = name.lower()
+            if name.startswith(".") or "\n" in name:
+                continue
+            if low.endswith(".milk"):
+                found.append(os.path.join(root, name))
+            elif low.endswith(".milk2"):
+                skipped += 1
+    if not found:
+        extra = (" It has {} MilkDrop3 .milk2 file(s), which projectM can't play.".format(skipped)
+                 if skipped else "")
+        raise VideoMakerError("No Milkdrop presets (.milk files) in {}.{}".format(folder, extra))
+    return found, skipped
+
+
 def probe_duration(path: str, ffprobe: str = "ffprobe") -> float:
     cmd = [
         ffprobe, "-v", "error",
@@ -465,31 +623,53 @@ def probe_duration(path: str, ffprobe: str = "ffprobe") -> float:
     return duration
 
 
-def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None) -> None:
-    """Run ffmpeg with -progress pipe:1, reporting (fraction, seconds) as it goes."""
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-        **_subprocess_kwargs()
-    )
-    errors = []
+def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None, producer=None) -> None:
+    """Run ffmpeg with -progress pipe:1, reporting (fraction, seconds) as it goes.
 
-    def drain_stderr():
-        for line in proc.stderr:
-            errors.append(line)
-            del errors[:-40]
+    `producer`, if given, is a command whose stdout is piped into ffmpeg's
+    stdin (pm_render's raw Milkdrop frames)."""
+    feeder = None
+    if producer:
+        feeder = subprocess.Popen(producer, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, **_subprocess_kwargs())
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=feeder.stdout if feeder else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            **_subprocess_kwargs()
+        )
+    except BaseException:
+        if feeder:
+            feeder.kill()
+            feeder.wait()
+        raise
+    if feeder:
+        feeder.stdout.close()  # ffmpeg holds the read end now
+    errors, feeder_errors = [], []
+    stopped_feeder = [False]
+
+    def drain(stream, sink, binary):
+        for line in stream:
+            sink.append(line.decode("utf-8", "replace") if binary else line)
+            del sink[:-40]
+
+    def end(p):
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
 
     def stop():
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        stopped_feeder[0] = True
+        end(feeder)
+        end(proc)
 
     def watch_cancel():
         while proc.poll() is None:
@@ -497,7 +677,11 @@ def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None) -
                 stop()
                 return
 
-    threading.Thread(target=drain_stderr, daemon=True).start()
+    threads = [threading.Thread(target=drain, args=(proc.stderr, errors, False), daemon=True)]
+    if feeder:
+        threads.append(threading.Thread(target=drain, args=(feeder.stderr, feeder_errors, True), daemon=True))
+    for t in threads:
+        t.start()
     if cancel_event is not None:
         threading.Thread(target=watch_cancel, daemon=True).start()
 
@@ -509,14 +693,26 @@ def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None) -
             elif line.startswith("progress=end") and on_progress:
                 on_progress(1.0, total_seconds)
         proc.wait()
+        if feeder:
+            try:  # it stops by itself once ffmpeg closes the pipe
+                feeder.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                stopped_feeder[0] = True
+                end(feeder)
     except KeyboardInterrupt:
         stop()
         raise Cancelled("Cancelled.")
+    for t in threads:
+        t.join(timeout=2)
 
     if cancel_event is not None and cancel_event.is_set():
         raise Cancelled("Cancelled.")
+    if feeder and feeder.returncode and not stopped_feeder[0]:
+        detail = "".join(l for l in feeder_errors if "skipped preset" not in l).strip()
+        detail = "\n".join(detail.splitlines()[-8:]) or "(no error output)"
+        raise VideoMakerError("The Milkdrop renderer failed (exit code {}):\n{}".format(
+            feeder.returncode, detail))
     if proc.returncode != 0:
-        time.sleep(0.1)  # let the stderr thread catch up
         detail = "".join(errors).strip() or "(no error output)"
         message = "ffmpeg failed (exit code {}):\n{}".format(proc.returncode, detail)
         if "libx264" in detail and ("Unknown encoder" in detail or "not found" in detail):
@@ -543,11 +739,26 @@ def make_video(
     visualizer=None,
     preview_seconds=DEFAULT_PREVIEW_SECONDS,
     preview_start=None,
+    presets_dir=None,
+    preset_seconds=DEFAULT_PRESET_SECONDS,
+    shuffle=True,
 ) -> float:
     """Render the video. Writes to <out>.part and renames on success, so a
     cancelled or failed render never leaves a partial file (or clobbers an
-    existing one). Returns the audio duration in seconds."""
+    existing one). Returns the audio duration in seconds.
+
+    With the Milkdrop visualizer, presets come from `presets_dir` (default:
+    the bundled ones) and change every `preset_seconds`."""
     ffmpeg, ffprobe = require_ffmpeg()
+    style = normalize_visualizer(visualizer)
+    pm_render = presets = None
+    if style == MILKDROP:
+        pm_render = require_pm_render()
+        preset_seconds = check_preset_seconds(preset_seconds)
+        presets_dir = presets_dir or bundled_presets_dir()
+        if not presets_dir:
+            raise VideoMakerError("Choose a folder of Milkdrop presets (.milk files).")
+        presets = order_presets(find_presets(presets_dir)[0], shuffle, os.path.basename(audio))
     for label, path in (("Audio", audio), ("Visual", visual)):
         if label == "Visual" and not visual and visualizer:
             continue  # background is optional with a visualizer
@@ -570,17 +781,26 @@ def make_video(
         total = min(preview_seconds, duration - start)
     part = out + ".part"
     cmd = build_ffmpeg_command(audio, visual, part, res, fill, preview, ffmpeg=ffmpeg,
-                               visualizer=visualizer, preview_seconds=preview_seconds,
+                               visualizer=style, preview_seconds=preview_seconds,
                                preview_start=start)
+    producer = playlist = None
+    if style == MILKDROP:
+        fd, playlist = tempfile.mkstemp(prefix="nestwave-presets-", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(presets) + "\n")
+        size = milkdrop_render_size(*RESOLUTIONS[normalize_res(res)])
+        producer = build_milkdrop_command(pm_render, ffmpeg, audio, playlist, start, total, size,
+                                          preset_seconds, textures=presets_dir)
     try:
-        run_ffmpeg(cmd, total, on_progress, cancel_event)
+        run_ffmpeg(cmd, total, on_progress, cancel_event, producer=producer)
         os.replace(part, out)
     finally:
-        if os.path.exists(part):
-            try:
-                os.remove(part)
-            except OSError:
-                pass
+        for path in (part, playlist):
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
     return duration
 
 
@@ -884,9 +1104,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audio", help="audio file: " + " ".join(AUDIO_EXTS))
     parser.add_argument("--visual", help="image or video: " + " ".join(IMAGE_EXTS + VIDEO_EXTS)
                         + " (with --visualizer: optional background)")
-    parser.add_argument("--visualizer", choices=list(VISUALIZERS),
+    parser.add_argument("--visualizer", choices=list(ALL_VISUALIZERS),
                         help="draw an audio visualizer: "
-                        + ", ".join("{} = {}".format(k, v[0]) for k, v in VISUALIZERS.items()))
+                        + ", ".join("{} = {}".format(k, v[0]) for k, v in ALL_VISUALIZERS.items()))
+    parser.add_argument("--presets", metavar="FOLDER",
+                        help="milkdrop: folder of .milk presets, searched recursively "
+                        "(default: the presets that come with the app)")
+    parser.add_argument("--preset-seconds", type=float, default=DEFAULT_PRESET_SECONDS, metavar="SECONDS",
+                        help="milkdrop: change preset this often (default %(default)g)")
+    parser.add_argument("--no-shuffle", action="store_true",
+                        help="milkdrop: play presets in alphabetical order instead of shuffled")
     parser.add_argument("--out", help="output .mp4 path")
     parser.add_argument("--res", default=DEFAULT_RES, choices=list(RESOLUTIONS),
                         help="output height (default %(default)s)")
@@ -946,6 +1173,7 @@ def run_cli(argv) -> int:
     out = args.out if os.path.splitext(args.out)[1] else args.out + ".mp4"
     try:
         check_preview_length(args.preview_length)
+        check_preset_seconds(args.preset_seconds)
         preview_start = None if args.preview_start is None else parse_timecode(args.preview_start)
     except ValueError as exc:
         parser.error(str(exc))
@@ -963,7 +1191,9 @@ def run_cli(argv) -> int:
     try:
         make_video(args.audio, args.visual or "", out, args.res, args.fill, args.preview,
                    on_progress, visualizer=args.visualizer,
-                   preview_seconds=args.preview_length, preview_start=preview_start)
+                   preview_seconds=args.preview_length, preview_start=preview_start,
+                   presets_dir=args.presets, preset_seconds=args.preset_seconds,
+                   shuffle=not args.no_shuffle)
     except Cancelled:
         sys.stderr.write("\nCancelled; partial file deleted.\n")
         return 130
@@ -979,12 +1209,13 @@ def run_cli(argv) -> int:
 # --------------------------------------------------------------------------
 
 RES_LABELS = {
+    "720p  (1280 × 720)": "720",
     "1080p  (1920 × 1080)": "1080",
     "1440p  (2560 × 1440)": "1440",
     "2160p  (3840 × 2160, 4K)": "2160",
 }
 NO_VISUALIZER = "None (image or video only)"
-VISUALIZER_LABELS = dict([(NO_VISUALIZER, None)] + [(v[0], k) for k, v in VISUALIZERS.items()])
+VISUALIZER_LABELS = dict([(NO_VISUALIZER, None)] + [(v[0], k) for k, v in ALL_VISUALIZERS.items()])
 PREVIEW_LENGTHS = tuple(range(PREVIEW_MIN_SECONDS, PREVIEW_MAX_SECONDS + 1, 5))
 
 
@@ -997,12 +1228,18 @@ class App:
         self.audio = tk.StringVar()
         self.visual = tk.StringVar()
         self.out = tk.StringVar()
-        self.res = tk.StringVar(value=next(iter(RES_LABELS)))
+        self.res = tk.StringVar(value=next(k for k, v in RES_LABELS.items() if v == DEFAULT_RES))
         self.fill = tk.BooleanVar(value=False)
         self.visualizer = tk.StringVar(value=NO_VISUALIZER)
         self.visual_label = tk.StringVar(value="Image or video")
         self.preview_len = tk.StringVar(value=str(DEFAULT_PREVIEW_SECONDS))
         self.preview_from = tk.StringVar(value="")
+        self.settings = load_settings()
+        self.pm_render = find_pm_render()
+        self.presets_dir = tk.StringVar(value=self.settings.get("milkdrop_presets", ""))
+        self.preset_seconds = tk.StringVar(
+            value="{:g}".format(self.settings.get("milkdrop_preset_seconds", DEFAULT_PRESET_SECONDS)))
+        self.shuffle = tk.BooleanVar(value=self.settings.get("milkdrop_shuffle", True))
         self.status = tk.StringVar(
             value="Pick a recorded set, then an image or looping video, a visualizer, or both.")
         self.progress = tk.DoubleVar(value=0.0)
@@ -1012,7 +1249,6 @@ class App:
         self.cancel_event = None
         self.started = 0.0
         self.confirmed_out = None  # path the save dialog already confirmed
-        self.settings = load_settings()
         self.auto_update = tk.BooleanVar(value=self.settings.get("auto_update_check", True))
         self.update_busy = False
 
@@ -1042,27 +1278,53 @@ class App:
         file_row(0, "Audio (DJ set)", self.audio, self.choose_audio)
 
         ttk.Label(frame, text="Visualizer").grid(row=1, column=0, sticky="w", pady=4)
-        viz = ttk.Combobox(frame, textvariable=self.visualizer, values=list(VISUALIZER_LABELS),
+        labels = [label for label, key in VISUALIZER_LABELS.items()
+                  if key != MILKDROP or self.pm_render]
+        viz = ttk.Combobox(frame, textvariable=self.visualizer, values=labels,
                            state="readonly", width=26)
         viz.grid(row=1, column=1, sticky="w", pady=4)
         viz.bind("<<ComboboxSelected>>", lambda e: self._visualizer_changed())
 
-        file_row(2, self.visual_label, self.visual, self.choose_visual)
-        file_row(3, "Save as", self.out, self.choose_out, "Save as…")
+        # Milkdrop options, shown only while Milkdrop is the visualizer.
+        self.milkdrop_widgets = [
+            ttk.Label(frame, text="Milkdrop presets"),
+            ttk.Entry(frame, textvariable=self.presets_dir),
+            ttk.Button(frame, text="Choose…", command=self.choose_presets),
+        ]
+        for col, widget in enumerate(self.milkdrop_widgets):
+            widget.grid(row=2, column=col, sticky="ew" if col == 1 else "w", pady=4,
+                        padx=(8, 0) if col == 2 else (0, 10) if col == 0 else 0)
+        opts = ttk.Frame(frame)
+        opts.grid(row=3, column=1, columnspan=2, sticky="w", pady=(0, 4))
+        ttk.Combobox(opts, textvariable=self.preset_seconds, state="readonly", width=4,
+                     values=[str(n) for n in PRESET_SECONDS_CHOICES]).pack(side="left")
+        ttk.Label(opts, text="seconds per preset").pack(side="left", padx=(6, 14))
+        ttk.Checkbutton(opts, text="Shuffle", variable=self.shuffle).pack(side="left")
+        ttk.Button(opts, text="Get more presets…", command=lambda: open_path(PRESET_PACK_URL)).pack(
+            side="left", padx=(14, 0))
+        self.milkdrop_widgets.append(opts)
+        hint = ttk.Label(frame, foreground="gray", wraplength=480, text=(
+            "Leave the folder blank to use the built-in Nestwave presets, or choose a folder of "
+            ".milk files (subfolders are searched too). MilkDrop3 .milk2 presets aren't supported."))
+        hint.grid(row=4, column=1, columnspan=2, sticky="w", pady=(0, 6))
+        self.milkdrop_widgets.append(hint)
 
-        ttk.Label(frame, text="Resolution").grid(row=4, column=0, sticky="w", pady=4)
+        file_row(5, self.visual_label, self.visual, self.choose_visual)
+        file_row(6, "Save as", self.out, self.choose_out, "Save as…")
+
+        ttk.Label(frame, text="Resolution").grid(row=7, column=0, sticky="w", pady=4)
         ttk.Combobox(frame, textvariable=self.res, values=list(RES_LABELS), state="readonly",
-                     width=26).grid(row=4, column=1, sticky="w", pady=4)
+                     width=26).grid(row=7, column=1, sticky="w", pady=4)
 
-        ttk.Label(frame, text="Framing").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="Framing").grid(row=8, column=0, sticky="w", pady=4)
         framing = ttk.Frame(frame)
-        framing.grid(row=5, column=1, columnspan=2, sticky="w", pady=4)
+        framing.grid(row=8, column=1, columnspan=2, sticky="w", pady=4)
         ttk.Radiobutton(framing, text="Fit (black bars)", variable=self.fill, value=False).pack(side="left")
         ttk.Radiobutton(framing, text="Fill (crop)", variable=self.fill, value=True).pack(side="left", padx=(16, 0))
 
-        ttk.Label(frame, text="Preview").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="Preview").grid(row=9, column=0, sticky="w", pady=4)
         prev = ttk.Frame(frame)
-        prev.grid(row=6, column=1, columnspan=2, sticky="w", pady=4)
+        prev.grid(row=9, column=1, columnspan=2, sticky="w", pady=4)
         length = ttk.Combobox(prev, textvariable=self.preview_len, values=[str(n) for n in PREVIEW_LENGTHS],
                               state="readonly", width=4)
         length.pack(side="left")
@@ -1072,12 +1334,12 @@ class App:
         ttk.Label(prev, text="mm:ss (blank = middle of the set)", foreground="gray").pack(side="left", padx=(6, 0))
 
         ttk.Progressbar(frame, variable=self.progress, maximum=100.0, mode="determinate").grid(
-            row=7, column=0, columnspan=3, sticky="ew", pady=(14, 4))
+            row=10, column=0, columnspan=3, sticky="ew", pady=(14, 4))
         ttk.Label(frame, textvariable=self.status, wraplength=600).grid(
-            row=8, column=0, columnspan=3, sticky="w")
+            row=11, column=0, columnspan=3, sticky="w")
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=9, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        buttons.grid(row=12, column=0, columnspan=3, sticky="e", pady=(14, 0))
         self.preview_btn = ttk.Button(buttons, command=lambda: self.start(True))
         self._update_preview_label()
         self.make_btn = ttk.Button(buttons, text="Make video", command=lambda: self.start(False))
@@ -1086,22 +1348,34 @@ class App:
         self.make_btn.pack(side="left", padx=8)
         self.cancel_btn.pack(side="left")
 
-        ttk.Separator(frame).grid(row=10, column=0, columnspan=3, sticky="ew", pady=(14, 8))
+        ttk.Separator(frame).grid(row=13, column=0, columnspan=3, sticky="ew", pady=(14, 8))
         footer = ttk.Frame(frame)
-        footer.grid(row=11, column=0, columnspan=3, sticky="ew")
+        footer.grid(row=14, column=0, columnspan=3, sticky="ew")
         ttk.Label(footer, text="v" + __version__, foreground="gray").pack(side="left")
         self.update_btn = ttk.Button(footer, text="Check for updates",
                                      command=lambda: self._start_update_check(manual=True))
         self.update_btn.pack(side="right")
         ttk.Checkbutton(footer, text="Check automatically", variable=self.auto_update,
                         command=self._toggle_auto_update).pack(side="right", padx=(0, 10))
+        self._visualizer_changed()
 
     def _update_preview_label(self):
         self.preview_btn.configure(text="Preview {} s".format(self.preview_len.get()))
 
     def _visualizer_changed(self):
-        has_viz = VISUALIZER_LABELS.get(self.visualizer.get()) is not None
-        self.visual_label.set("Background (optional)" if has_viz else "Image or video")
+        style = VISUALIZER_LABELS.get(self.visualizer.get())
+        self.visual_label.set("Background (optional)" if style else "Image or video")
+        for widget in self.milkdrop_widgets:
+            if style == MILKDROP:
+                widget.grid()
+            else:
+                widget.grid_remove()
+
+    def choose_presets(self):
+        path = filedialog.askdirectory(title="Choose a folder of Milkdrop presets (.milk)",
+                                       initialdir=self.presets_dir.get() or None, mustexist=True)
+        if path:
+            self.presets_dir.set(path)
 
     # pickers ------------------------------------------------------------
 
@@ -1175,6 +1449,16 @@ class App:
             preview_len = check_preview_length(self.preview_len.get())
             text = self.preview_from.get().strip()
             preview_start = parse_timecode(text) if text else None
+            milkdrop = None
+            if visualizer == MILKDROP:
+                folder = self.presets_dir.get().strip()
+                milkdrop = {"presets_dir": folder or None,
+                            "preset_seconds": check_preset_seconds(self.preset_seconds.get()),
+                            "shuffle": bool(self.shuffle.get())}
+                self.settings.update(milkdrop_presets=folder,
+                                     milkdrop_preset_seconds=milkdrop["preset_seconds"],
+                                     milkdrop_shuffle=milkdrop["shuffle"])
+                save_settings(self.settings)
         except FFmpegNotFound as exc:
             messagebox.showerror("ffmpeg not found", str(exc), parent=self.root)
             return
@@ -1213,17 +1497,20 @@ class App:
         self._set_running(True)
         self.worker = threading.Thread(
             target=self._work,
-            args=(audio, visual, out, res, self.fill.get(), preview, visualizer, preview_len, preview_start),
+            args=(audio, visual, out, res, self.fill.get(), preview, visualizer, preview_len, preview_start,
+                  milkdrop or {}),
             daemon=True)
         self.worker.start()
 
-    def _work(self, audio, visual, out, res, fill, preview, visualizer, preview_len, preview_start):
+    def _work(self, audio, visual, out, res, fill, preview, visualizer, preview_len, preview_start,
+              milkdrop):
         info = ""
         try:
             duration = make_video(audio, visual, out, res, fill, preview,
                                   on_progress=lambda f, s: self.events.put(("progress", f, s)),
                                   cancel_event=self.cancel_event, visualizer=visualizer,
-                                  preview_seconds=preview_len, preview_start=preview_start)
+                                  preview_seconds=preview_len, preview_start=preview_start,
+                                  **milkdrop)
             if preview:
                 start = choose_preview_start(duration, preview_len, preview_start)
                 info = "{} s from {} of {}".format(

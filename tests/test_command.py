@@ -87,7 +87,8 @@ def test_progress_pipe_flag():
     assert "-progress" not in cmd_for(progress=False)
 
 
-@pytest.mark.parametrize("res,size", [("1080", "1920:1080"), ("1440", "2560:1440"),
+@pytest.mark.parametrize("res,size", [("720", "1280:720"), ("720p", "1280:720"),
+                                      ("1080", "1920:1080"), ("1440", "2560:1440"),
                                       ("2160", "3840:2160"), (2160, "3840:2160"),
                                       ("1440p", "2560:1440")])
 def test_resolutions(res, size):
@@ -96,7 +97,7 @@ def test_resolutions(res, size):
 
 def test_bad_resolution():
     with pytest.raises(ValueError):
-        cmd_for(res="720")
+        cmd_for(res="480")
 
 
 def test_fit_pads_with_black_bars():
@@ -258,7 +259,8 @@ def test_visualizer_over_looping_video():
     assert "pad=1920:1080" in value_after(cmd, "-filter_complex")  # fit = black bars
 
 
-@pytest.mark.parametrize("res,size", [("1080", "1920:1080"), ("1440", "2560:1440"), ("2160", "3840:2160")])
+@pytest.mark.parametrize("res,size", [("720", "1280:720"), ("1080", "1920:1080"),
+                                      ("1440", "2560:1440"), ("2160", "3840:2160")])
 @pytest.mark.parametrize("style", sorted(STYLE_FILTERS))
 def test_visualizer_output_size(style, res, size):
     graph = value_after(nvm.build_ffmpeg_command("set.wav", "", "o.mp4", res=res, visualizer=style),
@@ -284,9 +286,9 @@ def _parse_graph(graph):
     return produced
 
 
-@pytest.mark.parametrize("style", sorted(STYLE_FILTERS))
+@pytest.mark.parametrize("style", sorted(STYLE_FILTERS) + ["milkdrop"])
 @pytest.mark.parametrize("visual", ["", "b.png"])
-@pytest.mark.parametrize("res", ["1080", "2160"])
+@pytest.mark.parametrize("res", ["720", "1080", "2160"])
 def test_blends_happen_in_rgb(style, visual, res):
     # multiply/screen on YUV chroma planes tints the picture, so both inputs
     # of every blend must be RGB (gbrp) frames.
@@ -311,12 +313,12 @@ def test_blends_happen_in_rgb(style, visual, res):
             assert len(inputs) == 2
             for label in inputs:
                 assert is_rgb(label), (label, produced[label])
-    assert blends or style == "spectrum"
+    assert blends or style == "spectrum" or (style == "milkdrop" and not visual)
 
 
 def test_unknown_visualizer():
     with pytest.raises(ValueError):
-        nvm.build_ffmpeg_command("a.wav", "", "o.mp4", visualizer="milkdrop")
+        nvm.build_ffmpeg_command("a.wav", "", "o.mp4", visualizer="winamp")
 
 
 def test_needs_visual_or_visualizer():
@@ -336,11 +338,12 @@ def test_cli_visualizer_makes_visual_optional(monkeypatch):
                      "--preview", "--preview-length", "30", "--preview-start", "1:00:00"])
     assert code == 0
     assert seen == {"audio": "set.wav", "visual": "", "out": "x.mp4", "visualizer": "scope",
-                    "preview_seconds": 30, "preview_start": 3600}
+                    "preview_seconds": 30, "preview_start": 3600, "presets_dir": None,
+                    "preset_seconds": nvm.DEFAULT_PRESET_SECONDS, "shuffle": True}
 
 
 @pytest.mark.parametrize("args", [["--preview-length", "45"], ["--preview-start", "soon"],
-                                  ["--visualizer", "milkdrop"]])
+                                  ["--visualizer", "winamp"], ["--preset-seconds", "2"]])
 def test_cli_rejects_bad_preview_and_style(args):
     with pytest.raises(SystemExit):
         nvm.main(["--audio", "a.wav", "--visual", "b.png", "--out", "c.mp4"] + args)
