@@ -23,6 +23,7 @@ import queue
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -710,15 +711,101 @@ def probe_duration(path: str, ffprobe: str = "ffprobe") -> float:
     return duration
 
 
-def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None, producer=None) -> None:
+# A render's processes outlive the app if the app is killed or crashes:
+# ffmpeg doesn't notice that nobody reads its progress any more. So each
+# render runs in its own process groups, and a tiny shell watchdog holds a
+# pipe from the app. If the pipe closes without "done" (the app is gone,
+# however it ended), the watchdog stops the groups and deletes the files.
+_WATCHDOG_SCRIPT = r"""
+IFS= read -r line
+[ "$line" = done ] && exit 0
+for a; do case $a in -[0-9]*) kill -s TERM -- "$a" 2>/dev/null;; esac; done
+sleep 2
+for a; do case $a in -[0-9]*) kill -s KILL -- "$a" 2>/dev/null;; *) rm -f -- "$a";; esac; done
+"""
+_POSIX = os.name == "posix"
+
+
+def _render_popen_kwargs() -> dict:
+    kwargs = _subprocess_kwargs()
+    if _POSIX:
+        kwargs["start_new_session"] = True  # own process group, killed as a whole
+    return kwargs
+
+
+def _stop_process(p, timeout: float = 5) -> None:
+    """Stop a render process and, on POSIX, everything it started."""
+    if p is None:
+        return
+
+    def signal_it(sig):
+        if _POSIX:
+            try:
+                os.killpg(p.pid, sig)
+                return
+            except OSError:  # the group is gone
+                pass
+        if p.poll() is None:
+            p.send_signal(sig)
+
+    if _POSIX:
+        signal_it(signal.SIGTERM)
+    elif p.poll() is None:
+        p.terminate()
+    try:
+        p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        signal_it(signal.SIGKILL if _POSIX else signal.SIGTERM)
+        p.wait()
+    if _POSIX:  # leftovers such as pm_render's audio decoder
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def start_watchdog(procs, cleanup_paths=()):
+    """Start the watchdog for `procs`; None where there's no /bin/sh (Windows)."""
+    if not _POSIX or not os.path.exists("/bin/sh"):
+        return None
+    args = ["-{}".format(p.pid) for p in procs if p is not None]
+    args += [os.path.abspath(f) for f in cleanup_paths if f]
+    try:
+        return subprocess.Popen(["/bin/sh", "-c", _WATCHDOG_SCRIPT, "nestwave-watchdog"] + args,
+                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True,
+                                **_subprocess_kwargs())
+    except OSError:
+        return None
+
+
+def stop_watchdog(watchdog) -> None:
+    """Tell the watchdog the render ended normally."""
+    if watchdog is None:
+        return
+    try:
+        watchdog.stdin.write(b"done\n")
+        watchdog.stdin.close()
+    except OSError:
+        pass
+    try:
+        watchdog.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        watchdog.kill()
+        watchdog.wait()
+
+
+def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None, producer=None,
+               cleanup_paths=()) -> None:
     """Run ffmpeg with -progress pipe:1, reporting (fraction, seconds) as it goes.
 
     `producer`, if given, is a command whose stdout is piped into ffmpeg's
-    stdin (pm_render's raw Milkdrop frames)."""
+    stdin (pm_render's raw Milkdrop frames). If this process dies while they
+    run, a watchdog stops them and deletes `cleanup_paths`."""
     feeder = None
     if producer:
         feeder = subprocess.Popen(producer, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, **_subprocess_kwargs())
+                                  stderr=subprocess.PIPE, **_render_popen_kwargs())
     try:
         proc = subprocess.Popen(
             cmd,
@@ -727,15 +814,21 @@ def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None, p
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
-            **_subprocess_kwargs()
+            **_render_popen_kwargs()
         )
     except BaseException:
-        if feeder:
-            feeder.kill()
-            feeder.wait()
+        _stop_process(feeder, timeout=2)
         raise
+    watchdog = start_watchdog([feeder, proc], cleanup_paths)
     if feeder:
         feeder.stdout.close()  # ffmpeg holds the read end now
+    try:
+        _follow_ffmpeg(proc, feeder, total_seconds, on_progress, cancel_event)
+    finally:
+        stop_watchdog(watchdog)
+
+
+def _follow_ffmpeg(proc, feeder, total_seconds, on_progress, cancel_event) -> None:
     errors, feeder_errors = [], []
     stopped_feeder = [False]
 
@@ -744,19 +837,10 @@ def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None, p
             sink.append(line.decode("utf-8", "replace") if binary else line)
             del sink[:-40]
 
-    def end(p):
-        if p is not None and p.poll() is None:
-            p.terminate()
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-
     def stop():
         stopped_feeder[0] = True
-        end(feeder)
-        end(proc)
+        _stop_process(feeder)
+        _stop_process(proc)
 
     def watch_cancel():
         while proc.poll() is None:
@@ -785,10 +869,13 @@ def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None, p
                 feeder.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 stopped_feeder[0] = True
-                end(feeder)
+                _stop_process(feeder)
     except KeyboardInterrupt:
         stop()
         raise Cancelled("Cancelled.")
+    except BaseException:  # e.g. an error in on_progress: don't leave ffmpeg running
+        stop()
+        raise
     for t in threads:
         t.join(timeout=2)
 
@@ -805,6 +892,31 @@ def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None, p
         if "libx264" in detail and ("Unknown encoder" in detail or "not found" in detail):
             message += "\n\nThis ffmpeg build has no libx264 encoder.\n\n" + FFMPEG_INSTALL_HINTS
         raise VideoMakerError(message)
+
+
+def lock_partial_file(part: str, out: str):
+    """Claim `part` for this render; refuse if another render is writing it.
+
+    Returns an open file whose lock lasts until it's closed, or None where
+    locking isn't available."""
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        return None
+    try:
+        handle = open(part, "ab")
+    except OSError as exc:
+        raise VideoMakerError("Can't write {}: {}".format(part, exc.strerror or exc))
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise VideoMakerError(
+            "Another render is already making {}.\n\nWait for it to finish or cancel it, "
+            "or save this one under a different name.".format(os.path.basename(out)))
+    except OSError:  # some network drives have no locks; go ahead without one
+        pass
+    return handle
 
 
 def _same_file(a: str, b: str) -> bool:
@@ -881,6 +993,7 @@ def make_video(
                                     visualizer=style, preview_seconds=preview_seconds,
                                     preview_start=start, encoder=enc, apple_silicon=apple_silicon)
 
+    lock = lock_partial_file(part, out)  # before the finally below, which deletes `part`
     producer = playlist = None
     if style == MILKDROP:
         fd, playlist = tempfile.mkstemp(prefix="nestwave-presets-", suffix=".txt")
@@ -889,26 +1002,31 @@ def make_video(
         size = milkdrop_render_size(*RESOLUTIONS[normalize_res(res)])
         producer = build_milkdrop_command(pm_render, ffmpeg, audio, playlist, start, total, size,
                                           preset_seconds, textures=presets_dir)
+    cleanup = (part, playlist)
     try:
         if on_encoder:
             on_encoder(encoder)
         try:
-            run_ffmpeg(command(encoder), total, on_progress, cancel_event, producer=producer)
+            run_ffmpeg(command(encoder), total, on_progress, cancel_event, producer=producer,
+                       cleanup_paths=cleanup)
         except VideoMakerError as exc:
             if encoder != "hardware" or isinstance(exc, Cancelled) or not _hardware_encoder_failed(str(exc)):
                 raise
             encoder = "x264"  # e.g. the media engine is busy or refuses this size
             if on_encoder:
                 on_encoder(encoder)
-            run_ffmpeg(command(encoder), total, on_progress, cancel_event, producer=producer)
+            run_ffmpeg(command(encoder), total, on_progress, cancel_event, producer=producer,
+                       cleanup_paths=cleanup)
         os.replace(part, out)
     finally:
-        for path in (part, playlist):
+        for path in cleanup:
             if path and os.path.exists(path):
                 try:
                     os.remove(path)
                 except OSError:
                     pass
+        if lock is not None:
+            lock.close()
     return duration
 
 
@@ -1377,6 +1495,8 @@ class App:
 
         self._build()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if sys.platform == "darwin":  # Cmd-Q and Quit in the Dock skip WM_DELETE_WINDOW
+            root.createcommand("::tk::mac::Quit", self.on_close)
         root.after(100, self._poll)
         root.after(300, self._check_ffmpeg)
         root.after(2000, self._auto_check_update)

@@ -192,7 +192,9 @@ has fully downloaded. The video ends exactly when the audio ends. Tags from the 
 title, are copied over.
 
 The render writes to `<name>.mp4.part` and renames it when finished, so a cancelled or failed render
-never leaves a broken file and never overwrites an existing video. The app also refuses to write over one
+never leaves a broken file and never overwrites an existing video. Only one render at a time can write to
+a given file; a second one is refused. If the app is force-quit or crashes mid-render, a small watchdog
+process stops ffmpeg and the Milkdrop renderer and deletes the unfinished file (macOS and Linux). The app also refuses to write over one
 of its input files.
 
 ## YouTube notes
