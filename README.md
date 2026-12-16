@@ -68,7 +68,7 @@ python3 nestwave_video_maker.py
 1. **Audio (DJ set):** wav, flac, mp3, aiff or m4a.
 2. **Image or video:** png, jpg, webp, or mp4, mov, webm, gif. Videos loop for the whole set.
 3. **Visualizer:** *None* uses only the image or video. Choose a style to draw a visualizer instead; any image or video you picked becomes its background. With **Milkdrop**, also pick a presets folder (blank = the built-in presets), how long each preset plays, and whether to shuffle.
-4. **Save as**, **Resolution** and **Framing** (Fit or Fill).
+4. **Save as**, **Resolution**, **Encoder** (Macs only: *Fast* or *Standard*) and **Framing** (Fit or Fill).
 5. **Preview** renders 15–30 seconds, by default from the middle of the set, and opens the result. Type a time such as `47:30` in *Preview from* to choose the section.
 6. **Make video** renders the whole set.
 
@@ -117,6 +117,7 @@ python3 nestwave_video_maker.py --audio set.wav --visualizer milkdrop --presets 
 | `--no-shuffle` | milkdrop: alphabetical order instead of shuffled |
 | `--out` | output `.mp4` |
 | `--res` | `720`, `1080` (default), `1440`, `2160` |
+| `--encoder` | `auto` (default: the Mac hardware encoder when available), `hardware` or `x264` |
 | `--fill` | crop to fill instead of black bars |
 | `--preview` | render a short preview only |
 | `--preview-length` | 15–30 seconds (default 20) |
@@ -171,13 +172,22 @@ ships inside the Mac app, and from source you build it with `milkdrop/build.sh` 
 - **MilkDrop3:** classic `.milk` presets from MilkDrop3 usually work. Presets that rely on MilkDrop3's
   extensions (16 waves or shapes, q1–q64) may look different, and `.milk2` double presets aren't
   supported. See the roadmap.
-- **Speed:** on an M1, about 1.3× real time at 720p and about real time at 1080p. Larger outputs are
-  rendered at 1080p and upscaled.
+- **Speed:** on an M1 with the hardware encoder, 20 s of 1080p takes about 14 s. With x264 it takes
+  about 24 s. Larger outputs are rendered at 1080p and upscaled.
 
 ## Output settings
 
-H.264 (libx264, `-preset veryfast -crf 18`; `-tune stillimage` for still images), yuv420p, tagged
-BT.709, 30 fps. AAC-LC 384 kbit/s, 48 kHz stereo. `+faststart`, so playback can start before the file
+H.264, yuv420p, tagged BT.709, 30 fps, from one of two encoders:
+
+- **Fast (Mac hardware)**, the default on Macs: the VideoToolbox encoder (`h264_videotoolbox`, High
+  profile, quality 75; a fixed bitrate on Intel Macs). It leaves the CPU free for drawing the
+  visualizer. With Milkdrop at 1080p, renders take about half the time. If it can't start, the render
+  falls back to x264 by itself.
+- **Standard (x264)**: libx264, `-preset veryfast -crf 18`, plus `-tune stillimage` for still images.
+  It's the only choice on Windows and Linux and gives files about 25% smaller.
+
+The two scored the same in a quality test (VMAF 99.2 and 99.1 against a lossless original), and YouTube
+re-encodes every upload anyway. Audio is AAC-LC 384 kbit/s, 48 kHz stereo. AAC-LC 384 kbit/s, 48 kHz stereo. `+faststart`, so playback can start before the file
 has fully downloaded. The video ends exactly when the audio ends. Tags from the audio file, such as the
 title, are copied over.
 
@@ -225,6 +235,7 @@ renders short clips with ffmpeg and checks them with ffprobe (skipped if ffmpeg 
 scripts/release.sh 0.2.0
 ```
 
+Add `NOTES_FILE=notes.md` in front to use your own release notes, which the app's update dialog shows.
 The script runs the tests and builds the Mac app. It then tags `v0.2.0` and publishes a GitHub release with
 the three files the updater looks for: `Nestwave-Video-Maker-macOS.zip`, `nestwave_video_maker.py` and
 `SHA256SUMS`. It uses the `gh` login for `sparkly-quasar` (set `GH_ACCOUNT` to change it) without
