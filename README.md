@@ -117,6 +117,7 @@ python3 nestwave_video_maker.py --audio set.wav --visualizer milkdrop --presets 
 | `--no-shuffle` | milkdrop: alphabetical order instead of shuffled |
 | `--out` | output `.mp4` |
 | `--res` | `720`, `1080` (default), `1440`, `2160` |
+| `--skip-slow-presets` | Milkdrop: leave out presets too heavy to draw in real time |
 | `--encoder` | `auto` (default: the Mac hardware encoder when available), `hardware` or `x264` |
 | `--fill` | crop to fill instead of black bars |
 | `--preview` | render a short preview only |
@@ -172,8 +173,15 @@ ships inside the Mac app, and from source you build it with `milkdrop/build.sh` 
 - **MilkDrop3:** classic `.milk` presets from MilkDrop3 usually work. Presets that rely on MilkDrop3's
   extensions (16 waves or shapes, q1–q64) may look different, and `.milk2` double presets aren't
   supported. See the roadmap.
-- **Speed:** on an M1 with the hardware encoder, 20 s of 1080p takes about 14 s. With x264 it takes
-  about 24 s. Larger outputs are rendered at 1080p and upscaled.
+- **Speed:** on an M1 with the hardware encoder, 20 s of 1080p takes about 14 s with typical
+  presets, against about 24 s with x264. Larger outputs are rendered at 1080p and upscaled. Speed
+  depends mostly on the presets: big packs such as Cream of the Crop include some that draw at a
+  few frames a second, which can make part of a render several times slower than real time.
+- **Skip slow presets** (off by default): before rendering, the app times each preset it's about to
+  use at the render size and leaves out the ones that can't draw 30 frames a second. This takes about
+  a third of a second per preset on an M1, about a minute for a 2-hour set at 30 s a preset. In a
+  test of 60 random Cream of the Crop presets, it left out 12, the slowest drawing 4–8 frames a second. The timings are
+  remembered, so the next render and any preview start straight away and pick the same presets.
 
 ## Output settings
 

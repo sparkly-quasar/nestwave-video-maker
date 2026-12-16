@@ -338,9 +338,11 @@ def test_cli_visualizer_makes_visual_optional(monkeypatch):
                      "--preview", "--preview-length", "30", "--preview-start", "1:00:00"])
     assert code == 0
     assert callable(seen.pop("on_encoder"))
+    assert callable(seen.pop("on_status"))
     assert seen == {"audio": "set.wav", "visual": "", "out": "x.mp4", "visualizer": "scope",
                     "preview_seconds": 30, "preview_start": 3600, "presets_dir": None,
-                    "preset_seconds": nvm.DEFAULT_PRESET_SECONDS, "shuffle": True, "encoder": "auto"}
+                    "preset_seconds": nvm.DEFAULT_PRESET_SECONDS, "shuffle": True, "encoder": "auto",
+                    "skip_slow": False}
 
 
 @pytest.mark.parametrize("args", [["--preview-length", "45"], ["--preview-start", "soon"],

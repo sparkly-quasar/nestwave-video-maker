@@ -14,6 +14,11 @@
  * so a preview starting at 45:00 shows the same preset the full render shows
  * at 45:00. A preset that fails to load or compile is skipped.
  *
+ * --benchmark instead times each preset at --size with a fixed test signal
+ * (no audio file needed) and prints one line per preset to stdout:
+ * "<ms per frame>\t<path>", or "fail\t<path>" if it didn't load. Timing stops
+ * early once a preset is clearly slower than --max-ms per frame.
+ *
  * Exit codes: 0 ok (also when the encoder stops reading early), 1 bad usage
  * or setup, 3 no preset could be loaded, 4 the audio couldn't be decoded.
  *
@@ -31,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define RATE 44100
 
@@ -92,11 +98,86 @@ static int load_slot(projectm_handle pm, list_t *presets, long slot, int smooth)
     return -1;
 }
 
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+/* A fixed, music-like test signal for --benchmark: a kick on every beat at
+ * 125 bpm, a bass note and some noise, so audio-reactive presets do work. */
+static void test_signal(float *pcm, long first_sample, size_t n) {
+    static unsigned int seed = 12345;
+    for (size_t i = 0; i < n; i++) {
+        double t = (double)(first_sample + (long)i) / RATE;
+        double beat = fmod(t, 0.48);
+        double kick = exp(-beat * 18) * sin(2 * M_PI * (50 + 90 * exp(-beat * 30)) * beat);
+        double bass = 0.3 * sin(2 * M_PI * 55 * t);
+        seed = seed * 1103515245u + 12345u;
+        double noise = 0.15 * ((double)(seed >> 8 & 0xffff) / 32768.0 - 1.0);
+        pcm[2 * i] = (float)(0.6 * kick + bass + noise);
+        pcm[2 * i + 1] = (float)(0.6 * kick + bass - noise);
+    }
+}
+
+static void render_one(projectm_handle pm, GLuint fbo, int width, int height, double t) {
+    projectm_set_frame_time(pm, t);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, width, height);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    projectm_opengl_render_frame_fbo(pm, fbo);
+}
+
+/* Time every preset; see --benchmark above. */
+static int benchmark(projectm_handle pm, GLuint fbo, list_t *presets, int width, int height, int fps,
+                     int frames, double max_ms) {
+    const int warmup = 3; /* the first frames compile shaders */
+    size_t chunk = (size_t)(RATE / fps);
+    float *pcm = malloc(sizeof(float) * 2 * chunk);
+    if (!pcm) die(1, "out of memory");
+    long sample = 0;
+    double t = 0;
+    for (int p = 0; p < presets->count; p++) {
+        g_failed = 0;
+        projectm_load_preset_file(pm, presets->items[p], false);
+        if (g_failed) {
+            printf("fail\t%s\n", presets->items[p]);
+            fflush(stdout);
+            continue;
+        }
+        double began = 0, spent = 0;
+        int timed = 0;
+        for (int f = 0; f < warmup + frames; f++) {
+            test_signal(pcm, sample, chunk);
+            sample += (long)chunk;
+            projectm_pcm_add_float(pm, pcm, (unsigned int)chunk, PROJECTM_STEREO);
+            if (f == warmup) {
+                glFinish();
+                began = now_ms();
+            }
+            render_one(pm, fbo, width, height, t);
+            t += 1.0 / fps;
+            if (f >= warmup) {
+                glFinish();
+                timed++;
+                spent = now_ms() - began;
+                if (spent > max_ms * frames) break; /* clearly too slow already */
+            }
+        }
+        if (printf("%.2f\t%s\n", spent / timed, presets->items[p]) < 0 || fflush(stdout) != 0) break;
+    }
+    free(pcm);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *audio = NULL, *textures = NULL, *ffmpeg = "ffmpeg";
     double start = 0, duration = 0, switch_every = 0, blend = 2.5;
     int width = 1280, height = 720, fps = 30, mesh_x = 64, mesh_y = 48;
     list_t presets = {0};
+    int bench = 0, bench_frames = 20;
+    double max_ms = 1e9;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -112,13 +193,19 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--mesh") && more) sscanf(argv[++i], "%dx%d", &mesh_x, &mesh_y);
         else if (!strcmp(a, "--textures") && more) textures = argv[++i];
         else if (!strcmp(a, "--playlist") && more) read_playlist(&presets, argv[++i]);
+        else if (!strcmp(a, "--benchmark")) bench = 1;
+        else if (!strcmp(a, "--frames") && more) bench_frames = atoi(argv[++i]);
+        else if (!strcmp(a, "--max-ms") && more) max_ms = atof(argv[++i]);
         else if (a[0] == '-' && a[1] == '-') die(1, "unknown option (see the usage in pm_render.c)");
         else list_add(&presets, a);
     }
-    if (!audio || duration <= 0 || presets.count == 0 || width < 16 || height < 16 || fps < 1)
+    if ((!bench && (!audio || duration <= 0)) || presets.count == 0 || width < 16 || height < 16 || fps < 1
+        || bench_frames < 1)
         die(1, "usage: pm_render --audio FILE --duration SECONDS [--start S] [--size WxH] [--fps N] "
                "[--switch S] [--blend S] [--mesh WxH] [--textures DIR] [--ffmpeg PATH] "
-               "[--playlist FILE] [preset.milk...]");
+               "[--playlist FILE] [preset.milk...]\n"
+               "       pm_render --benchmark [--size WxH] [--fps N] [--mesh WxH] [--frames N] "
+               "[--max-ms MS] [--textures DIR] [--playlist FILE] [preset.milk...]");
     if (switch_every <= 0) switch_every = 30;
     if (blend < 0) blend = 0;
     if (blend > switch_every / 2) blend = switch_every / 2;
@@ -168,6 +255,14 @@ int main(int argc, char **argv) {
         projectm_set_texture_search_paths(pm, paths, 1);
     }
 
+    if (bench) {
+        int rc = benchmark(pm, fbo, &presets, width, height, fps, bench_frames, max_ms);
+        projectm_destroy(pm);
+        CGLSetCurrentContext(NULL);
+        CGLDestroyContext(ctx);
+        return rc;
+    }
+
     char qaudio[8192], qffmpeg[4096], cmd[16384];
     shell_quote(qaudio, sizeof qaudio, audio);
     shell_quote(qffmpeg, sizeof qffmpeg, ffmpeg);
@@ -206,12 +301,7 @@ int main(int argc, char **argv) {
         if (got < want_samples) memset(pcm + 2 * got, 0, sizeof(float) * 2 * (want_samples - got));
         projectm_pcm_add_float(pm, pcm, (unsigned int)want_samples, PROJECTM_STEREO);
 
-        projectm_set_frame_time(pm, t);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        glViewport(0, 0, width, height);
-        glClearColor(0, 0, 0, 1);
-        glClear(GL_COLOR_BUFFER_BIT);
-        projectm_opengl_render_frame_fbo(pm, fbo);
+        render_one(pm, fbo, width, height, t);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
         glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
         if (fwrite(pixels, 1, frame_bytes, stdout) != frame_bytes || fflush(stdout) != 0) {

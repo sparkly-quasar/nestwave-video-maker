@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import queue
@@ -293,6 +294,151 @@ def order_presets(paths, shuffle: bool = True, seed_text: str = ""):
     if shuffle:
         random.Random(zlib.crc32(seed_text.encode("utf-8"))).shuffle(ordered)
     return ordered
+
+
+# "Skip slow presets": each preset is timed at the render size first (pm_render
+# --benchmark), and ones that can't draw at least this many frames a second
+# are left out. Timings are cached per machine, so a preview and the full
+# render of the same set leave out the same presets.
+SLOW_PRESET_FPS = 30
+BENCHMARK_FRAMES = 20
+
+
+def preset_speed_cache_path() -> str:
+    return os.path.join(os.path.dirname(settings_path()), "preset-speed.json")
+
+
+def load_preset_speeds() -> dict:
+    try:
+        with open(preset_speed_cache_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_preset_speeds(speeds: dict) -> None:
+    path = preset_speed_cache_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(speeds, fh)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def preset_speed_key(path: str, size) -> str:
+    """Changes when the preset file or the render size changes."""
+    try:
+        st = os.stat(path)
+        stamp = "{}:{}".format(st.st_size, int(st.st_mtime))
+    except OSError:
+        stamp = "?"
+    return "{}x{}|{}|{}".format(size[0], size[1], stamp, os.path.abspath(path))
+
+
+def build_benchmark_command(pm_render: str, playlist: str, size, textures=None,
+                            min_fps=SLOW_PRESET_FPS) -> list:
+    cmd = [pm_render, "--benchmark", "--size", "{}x{}".format(*size), "--fps", str(FPS),
+           "--mesh", "{}x{}".format(*MILKDROP_MESH), "--frames", str(BENCHMARK_FRAMES),
+           "--max-ms", "{:.3f}".format(1000.0 / min_fps), "--playlist", playlist]
+    if textures:
+        cmd += ["--textures", textures]
+    return cmd
+
+
+def slots_needed(start: float, duration: float, preset_seconds: float) -> int:
+    """How many preset slots the timeline from 0 to start+duration touches."""
+    return int(math.floor((start + duration) / preset_seconds + 1e-9)) + 1
+
+
+def pick_fast_presets(order, needed: int, speeds: dict, size, min_fps=SLOW_PRESET_FPS):
+    """Walk `order` keeping presets fast enough. Pure.
+
+    Returns (kept, unknown): the first `needed` fast presets, and the presets
+    that must be timed before that can be decided (empty when done)."""
+    limit = 1000.0 / min_fps
+    kept = []
+    for i, path in enumerate(order):
+        if len(kept) >= needed:
+            break
+        ms = speeds.get(preset_speed_key(path, size))
+        if ms is None:  # untimed: time these next, as many as could still be needed
+            unknown = []
+            for later in order[i:]:
+                if preset_speed_key(later, size) not in speeds:
+                    unknown.append(later)
+                if len(unknown) >= max(8, (needed - len(kept)) * 5 // 4 + 2):
+                    break
+            return kept, unknown
+        if ms != "fail" and float(ms) <= limit:
+            kept.append(path)
+    return kept, []
+
+
+def skip_slow_presets(pm_render, order, needed, size, textures=None, on_status=None,
+                      cancel_event=None, min_fps=SLOW_PRESET_FPS):
+    """The first `needed` presets of `order` that draw at least `min_fps`."""
+    speeds = load_preset_speeds()
+    checked = 0
+    try:
+        while True:
+            kept, unknown = pick_fast_presets(order, needed, speeds, size, min_fps)
+            if not unknown:
+                break
+            fd, playlist = tempfile.mkstemp(prefix="nestwave-bench-", suffix=".txt")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(unknown) + "\n")
+                checked = _run_benchmark(build_benchmark_command(pm_render, playlist, size, textures, min_fps),
+                                         speeds, size, checked, len(kept), needed, on_status, cancel_event,
+                                         min_fps)
+            finally:
+                os.remove(playlist)
+            for path in unknown:  # anything it didn't report (it crashed on it) counts as failed
+                speeds.setdefault(preset_speed_key(path, size), "fail")
+    finally:
+        save_preset_speeds(speeds)
+    if not kept:
+        raise VideoMakerError(
+            "None of these presets draws fast enough ({} frames a second at {}×{}). "
+            "Turn off “Skip slow presets”, or choose other presets.".format(min_fps, *size))
+    return kept
+
+
+def _run_benchmark(cmd, speeds, size, checked, kept, needed, on_status, cancel_event, min_fps) -> int:
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, **_render_popen_kwargs())
+    watchdog = start_watchdog([proc])
+    limit = 1000.0 / min_fps
+    try:
+        for line in proc.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                _stop_process(proc, timeout=2)
+                raise Cancelled("Cancelled.")
+            value, _, path = line.rstrip("\n").partition("\t")
+            if not path:
+                continue
+            if value != "fail":
+                try:
+                    value = round(float(value), 2)
+                except ValueError:
+                    value = "fail"
+            speeds[preset_speed_key(path, size)] = value
+            checked += 1
+            if value != "fail" and value <= limit:
+                kept += 1
+            if on_status:
+                on_status("Checking preset speeds: {} checked, {} of {} fast enough so far…".format(
+                    checked, min(kept, needed), needed))
+        proc.wait()
+    except BaseException:
+        _stop_process(proc, timeout=2)
+        raise
+    finally:
+        stop_watchdog(watchdog)
+    return checked
 
 
 def build_milkdrop_command(pm_render, ffmpeg, audio, playlist, start, duration, size,
@@ -943,6 +1089,8 @@ def make_video(
     shuffle=True,
     encoder="auto",
     on_encoder=None,
+    skip_slow=False,
+    on_status=None,
 ) -> float:
     """Render the video. Writes to <out>.part and renames on success, so a
     cancelled or failed render never leaves a partial file (or clobbers an
@@ -953,7 +1101,10 @@ def make_video(
 
     `encoder` is "auto", "hardware" or "x264". If the hardware encoder fails
     to start, the render is retried with x264. `on_encoder(name)` is told
-    which encoder is in use."""
+    which encoder is in use.
+
+    `skip_slow` leaves out presets too slow to draw in real time (Milkdrop
+    only); `on_status(text)` reports that check's progress."""
     ffmpeg, ffprobe = require_ffmpeg()
     style = normalize_visualizer(visualizer)
     encoder = resolve_encoder(encoder, ffmpeg)
@@ -995,15 +1146,18 @@ def make_video(
 
     lock = lock_partial_file(part, out)  # before the finally below, which deletes `part`
     producer = playlist = None
-    if style == MILKDROP:
-        fd, playlist = tempfile.mkstemp(prefix="nestwave-presets-", suffix=".txt")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(presets) + "\n")
-        size = milkdrop_render_size(*RESOLUTIONS[normalize_res(res)])
-        producer = build_milkdrop_command(pm_render, ffmpeg, audio, playlist, start, total, size,
-                                          preset_seconds, textures=presets_dir)
-    cleanup = (part, playlist)
     try:
+        if style == MILKDROP:
+            size = milkdrop_render_size(*RESOLUTIONS[normalize_res(res)])
+            if skip_slow:
+                presets = skip_slow_presets(pm_render, presets, slots_needed(start, total, preset_seconds),
+                                            size, presets_dir, on_status, cancel_event)
+            fd, playlist = tempfile.mkstemp(prefix="nestwave-presets-", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("\n".join(presets) + "\n")
+            producer = build_milkdrop_command(pm_render, ffmpeg, audio, playlist, start, total, size,
+                                              preset_seconds, textures=presets_dir)
+        cleanup = (part, playlist)
         if on_encoder:
             on_encoder(encoder)
         try:
@@ -1019,7 +1173,7 @@ def make_video(
                        cleanup_paths=cleanup)
         os.replace(part, out)
     finally:
-        for path in cleanup:
+        for path in (part, playlist):
             if path and os.path.exists(path):
                 try:
                     os.remove(path)
@@ -1343,6 +1497,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", help="output .mp4 path")
     parser.add_argument("--res", default=DEFAULT_RES, choices=list(RESOLUTIONS),
                         help="output height (default %(default)s)")
+    parser.add_argument("--skip-slow-presets", action="store_true",
+                        help="Milkdrop: time each preset first and leave out ones that can't draw "
+                        "{} frames a second at the render size (faster renders)".format(SLOW_PRESET_FPS))
     parser.add_argument("--encoder", default="auto", choices=list(ENCODERS),
                         help="hardware = the Mac's video encoder (fast), x264 = CPU (smaller files); "
                         "auto picks hardware when available (default)")
@@ -1423,6 +1580,8 @@ def run_cli(argv) -> int:
                    preview_seconds=args.preview_length, preview_start=preview_start,
                    presets_dir=args.presets, preset_seconds=args.preset_seconds,
                    shuffle=not args.no_shuffle, encoder=args.encoder,
+                   skip_slow=args.skip_slow_presets,
+                   on_status=lambda text: sys.stderr.write(text + "\r"),
                    on_encoder=lambda name: sys.stderr.write("Encoder: {}\n".format(
                        "Mac hardware (VideoToolbox)" if name == "hardware" else "x264")))
     except Cancelled:
@@ -1475,6 +1634,7 @@ class App:
         self.preset_seconds = tk.StringVar(
             value="{:g}".format(self.settings.get("milkdrop_preset_seconds", DEFAULT_PRESET_SECONDS)))
         self.shuffle = tk.BooleanVar(value=self.settings.get("milkdrop_shuffle", True))
+        self.skip_slow = tk.BooleanVar(value=self.settings.get("milkdrop_skip_slow", False))
         ffmpeg = find_tool("ffmpeg")
         self.hardware_ok = bool(ffmpeg) and has_hardware_encoder(ffmpeg)
         saved = self.settings.get("encoder", "hardware")
@@ -1490,6 +1650,7 @@ class App:
         self.started = 0.0
         self.confirmed_out = None  # path the save dialog already confirmed
         self.encoder_used = None
+        self.encode_started = None
         self.auto_update = tk.BooleanVar(value=self.settings.get("auto_update_check", True))
         self.update_busy = False
 
@@ -1543,12 +1704,15 @@ class App:
                      values=[str(n) for n in PRESET_SECONDS_CHOICES]).pack(side="left")
         ttk.Label(opts, text="seconds per preset").pack(side="left", padx=(6, 14))
         ttk.Checkbutton(opts, text="Shuffle", variable=self.shuffle).pack(side="left")
+        ttk.Checkbutton(opts, text="Skip slow presets", variable=self.skip_slow).pack(side="left", padx=(14, 0))
         ttk.Button(opts, text="Get more presets…", command=lambda: open_path(PRESET_PACK_URL)).pack(
             side="left", padx=(14, 0))
         self.milkdrop_widgets.append(opts)
         hint = ttk.Label(frame, foreground="gray", wraplength=480, text=(
             "Leave the folder blank to use the built-in Nestwave presets, or choose a folder of "
-            ".milk files (subfolders are searched too). MilkDrop3 .milk2 presets aren't supported."))
+            ".milk files (subfolders are searched too). MilkDrop3 .milk2 presets aren't supported. "
+            "Skip slow presets times each preset first and leaves out the ones too heavy to draw in "
+            "real time: faster renders, a few presets fewer."))
         hint.grid(row=4, column=1, columnspan=2, sticky="w", pady=(0, 6))
         self.milkdrop_widgets.append(hint)
 
@@ -1703,10 +1867,12 @@ class App:
                 folder = self.presets_dir.get().strip()
                 milkdrop = {"presets_dir": folder or None,
                             "preset_seconds": check_preset_seconds(self.preset_seconds.get()),
-                            "shuffle": bool(self.shuffle.get())}
+                            "shuffle": bool(self.shuffle.get()),
+                            "skip_slow": bool(self.skip_slow.get())}
                 self.settings.update(milkdrop_presets=folder,
                                      milkdrop_preset_seconds=milkdrop["preset_seconds"],
-                                     milkdrop_shuffle=milkdrop["shuffle"])
+                                     milkdrop_shuffle=milkdrop["shuffle"],
+                                     milkdrop_skip_slow=milkdrop["skip_slow"])
                 save_settings(self.settings)
         except FFmpegNotFound as exc:
             messagebox.showerror("ffmpeg not found", str(exc), parent=self.root)
@@ -1746,6 +1912,7 @@ class App:
         self.encoder_used = encoder
         self.cancel_event = threading.Event()
         self.started = time.monotonic()
+        self.encode_started = None
         self.progress.set(0)
         self.status.set("Starting preview…" if preview else "Starting…")
         self._set_running(True)
@@ -1765,6 +1932,7 @@ class App:
                                   cancel_event=self.cancel_event, visualizer=visualizer,
                                   preview_seconds=preview_len, preview_start=preview_start,
                                   on_encoder=lambda name: self.events.put(("encoder", name)),
+                                  on_status=lambda text: self.events.put(("status", text)),
                                   **milkdrop)
             if preview:
                 start = choose_preview_start(duration, preview_len, preview_start)
@@ -1805,7 +1973,12 @@ class App:
                 if event[0] == "progress":
                     latest = event
                 elif event[0] == "encoder":
+                    if self.encoder_used is None or self.encode_started is None:
+                        self.encode_started = time.monotonic()  # after any preset check
                     self.encoder_used = event[1]
+                elif event[0] == "status":
+                    if self.worker is not None and not self.cancel_event.is_set():
+                        self.status.set(event[1])
                 else:
                     self._handle(event)
         except queue.Empty:
@@ -1818,8 +1991,9 @@ class App:
                 fraction * 100, format_hms(seconds), format_hms(elapsed))
             if self.encoder_used == "hardware":
                 text += "  ·  hardware encoder"
+            encoding = time.monotonic() - (self.encode_started or self.started)
             if 0.02 < fraction < 1.0:
-                text += "  ·  about {} left".format(format_hms(elapsed / fraction - elapsed))
+                text += "  ·  about {} left".format(format_hms(encoding / fraction - encoding))
             self.status.set(text)
         self.root.after(100, self._poll)
 
