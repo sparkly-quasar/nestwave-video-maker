@@ -147,7 +147,8 @@ def test_make_video_passes_the_fast_playlist(tmp_path, fake_pm_render, monkeypat
                     audio], check=True)
     seen = {}
 
-    def fake_run(cmd, total, on_progress=None, cancel_event=None, producer=None, cleanup_paths=()):
+    def fake_run(cmd, total, on_progress=None, cancel_event=None, producer=None, cleanup_paths=(),
+                 preset_switches=None):
         playlist = producer[producer.index("--playlist") + 1]
         seen["playlist"] = open(playlist).read().split()
         raise nvm.VideoMakerError("stop here")

@@ -110,6 +110,21 @@ def test_preset_order():
     assert len(orders) > 1
 
 
+def test_parse_preset_switch():
+    assert nvm.parse_preset_switch("pm_render: 30.00s preset /p/a b.milk\n") == (30.0, "/p/a b.milk")
+    assert nvm.parse_preset_switch("pm_render: skipped preset /p/x.milk: bad\n") is None
+    assert nvm.parse_preset_switch("pm_render: Apple M1, OpenGL 4.1, 3 presets") is None
+
+
+def test_preset_log(tmp_path):
+    out = str(tmp_path / "set.mp4")
+    assert nvm.preset_log_path(out) == str(tmp_path / "set.presets.txt")
+    text = nvm.format_preset_log(out, [(2700.0, "/p/Geiss/a.milk"), (2730.0, "/elsewhere/b.milk")],
+                                 "/p", start=2700.0)
+    assert text.splitlines() == ["Milkdrop presets in set.mp4", "Presets folder: /p", "",
+                                 "    0:00  Geiss/a.milk", "    0:30  /elsewhere/b.milk"]
+
+
 def test_find_presets(tmp_path):
     (tmp_path / "pack" / "deep").mkdir(parents=True)
     (tmp_path / ".hidden").mkdir()
@@ -272,3 +287,5 @@ def test_cli_milkdrop_end_to_end(music, tmp_path):
     assert result.returncode == 0, result.stderr
     video, _, _ = probe(out)
     assert (video["width"], video["height"]) == (1280, 720)
+    log = open(nvm.preset_log_path(out), encoding="utf-8").read().splitlines()
+    assert log[3].startswith("    0:00  Nestwave - ") and log[4].startswith("    0:05  ")

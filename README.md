@@ -171,6 +171,8 @@ ships inside the Mac app, and from source you build it with `milkdrop/build.sh` 
 - **Timing:** presets change every 15 s–5 min with a 2.5-second blend, in shuffled or alphabetical order.
   Presets are scheduled on the set's own clock, so a preview from 45:00 shows the preset the full
   render will show at 45:00. A preset that fails to load is skipped.
+- **Preset log:** each Milkdrop video gets a `<video name>.presets.txt` beside it, listing every preset
+  it played and when, even when shuffled, so you can find one you liked later.
 - **MilkDrop3:** classic `.milk` presets from MilkDrop3 usually work. Presets that rely on MilkDrop3's
   extensions (16 waves or shapes, q1–q64) may look different, and `.milk2` double presets aren't
   supported. See the roadmap.

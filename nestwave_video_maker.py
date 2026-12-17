@@ -38,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover - depends on the Python build
     tk = None
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 APP_NAME = "Nestwave Video Maker"
 
 AUDIO_EXTS = (".wav", ".flac", ".mp3", ".aiff", ".aif", ".m4a")
@@ -642,6 +642,36 @@ def parse_progress_seconds(line: str):
     return None
 
 
+_PRESET_SWITCH = re.compile(r"^pm_render: (\d+(?:\.\d+)?)s preset (.+)$")
+
+
+def parse_preset_switch(line: str):
+    """(set time in seconds, preset path) from pm_render's "12.00s preset X"
+    line, or None."""
+    m = _PRESET_SWITCH.match(line.rstrip("\r\n"))
+    return (float(m.group(1)), m.group(2)) if m else None
+
+
+def preset_log_path(out: str) -> str:
+    """<video name>.presets.txt next to the video."""
+    return os.path.splitext(out)[0] + ".presets.txt"
+
+
+def format_preset_log(out: str, switches, presets_dir: str, start: float = 0.0) -> str:
+    """Which preset played when, on the video's own clock. Pure."""
+    lines = ["Milkdrop presets in {}".format(os.path.basename(out)),
+             "Presets folder: {}".format(presets_dir), ""]
+    for seconds, path in switches:
+        try:
+            name = os.path.relpath(path, presets_dir)
+        except ValueError:  # another drive on Windows
+            name = path
+        if name.startswith(".."):
+            name = path
+        lines.append("{:>8}  {}".format(format_hms(seconds - start), name))
+    return "\n".join(lines) + "\n"
+
+
 def parse_timecode(text) -> float:
     """Parse seconds, "mm:ss" or "h:mm:ss" (fractions allowed) into seconds."""
     if isinstance(text, (int, float)):
@@ -967,12 +997,13 @@ def stop_watchdog(watchdog) -> None:
 
 
 def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None, producer=None,
-               cleanup_paths=()) -> None:
+               cleanup_paths=(), preset_switches=None) -> None:
     """Run ffmpeg with -progress pipe:1, reporting (fraction, seconds) as it goes.
 
     `producer`, if given, is a command whose stdout is piped into ffmpeg's
     stdin (pm_render's raw Milkdrop frames). If this process dies while they
-    run, a watchdog stops them and deletes `cleanup_paths`."""
+    run, a watchdog stops them and deletes `cleanup_paths`. Each preset it
+    switches to is appended to `preset_switches` as (seconds, path)."""
     feeder = None
     if producer:
         feeder = subprocess.Popen(producer, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -994,18 +1025,24 @@ def run_ffmpeg(cmd, total_seconds: float, on_progress=None, cancel_event=None, p
     if feeder:
         feeder.stdout.close()  # ffmpeg holds the read end now
     try:
-        _follow_ffmpeg(proc, feeder, total_seconds, on_progress, cancel_event)
+        _follow_ffmpeg(proc, feeder, total_seconds, on_progress, cancel_event, preset_switches)
     finally:
         stop_watchdog(watchdog)
 
 
-def _follow_ffmpeg(proc, feeder, total_seconds, on_progress, cancel_event) -> None:
+def _follow_ffmpeg(proc, feeder, total_seconds, on_progress, cancel_event, preset_switches=None) -> None:
     errors, feeder_errors = [], []
     stopped_feeder = [False]
 
     def drain(stream, sink, binary):
         for line in stream:
-            sink.append(line.decode("utf-8", "replace") if binary else line)
+            line = line.decode("utf-8", "replace") if binary else line
+            if binary and preset_switches is not None:
+                switch = parse_preset_switch(line)
+                if switch:
+                    preset_switches.append(switch)
+                    continue
+            sink.append(line)
             del sink[:-40]
 
     def stop():
@@ -1123,7 +1160,8 @@ def make_video(
     existing one). Returns the audio duration in seconds.
 
     With the Milkdrop visualizer, presets come from `presets_dir` (default:
-    the bundled ones) and change every `preset_seconds`.
+    the bundled ones) and change every `preset_seconds`. The presets used are
+    listed, with their times, in <out name>.presets.txt.
 
     `encoder` is "auto", "hardware" or "x264". If the hardware encoder fails
     to start, the render is retried with x264. `on_encoder(name)` is told
@@ -1176,6 +1214,7 @@ def make_video(
 
     lock = lock_partial_file(part, out)  # before the finally below, which deletes `part`
     producer = playlist = None
+    switches = []
     try:
         if style == MILKDROP:
             size = milkdrop_render_size(*RESOLUTIONS[normalize_res(res)])
@@ -1192,16 +1231,23 @@ def make_video(
             on_encoder(encoder)
         try:
             run_ffmpeg(command(encoder), total, on_progress, cancel_event, producer=producer,
-                       cleanup_paths=cleanup)
+                       cleanup_paths=cleanup, preset_switches=switches)
         except VideoMakerError as exc:
             if encoder != "hardware" or isinstance(exc, Cancelled) or not _hardware_encoder_failed(str(exc)):
                 raise
             encoder = "x264"  # e.g. the media engine is busy or refuses this size
             if on_encoder:
                 on_encoder(encoder)
+            del switches[:]
             run_ffmpeg(command(encoder), total, on_progress, cancel_event, producer=producer,
-                       cleanup_paths=cleanup)
+                       cleanup_paths=cleanup, preset_switches=switches)
         os.replace(part, out)
+        if switches:
+            try:
+                with open(preset_log_path(out), "w", encoding="utf-8") as f:
+                    f.write(format_preset_log(out, switches, presets_dir, start))
+            except OSError:
+                pass  # the video is what matters
     finally:
         for path in (part, playlist):
             if path and os.path.exists(path):
