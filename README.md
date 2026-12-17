@@ -170,7 +170,8 @@ ships inside the Mac app, and from source you build it with `milkdrop/build.sh` 
   so the app doesn't bundle them.
 - **Timing:** presets change every 15 s–5 min with a 2.5-second blend, in shuffled or alphabetical order.
   Presets are scheduled on the set's own clock, so a preview from 45:00 shows the preset the full
-  render will show at 45:00. A preset that fails to load is skipped.
+  render will show at 45:00. A preset that fails to load is skipped, and one whose picture stays a single
+  flat colour, or almost entirely black, for 3 seconds is swapped for another for the rest of its turn.
 - **Preset log:** each Milkdrop video gets a `<video name>.presets.txt` beside it, listing every preset
   it played and when, even when shuffled, so you can find one you liked later.
 - **MilkDrop3:** classic `.milk` presets from MilkDrop3 usually work. Presets that rely on MilkDrop3's
@@ -248,8 +249,8 @@ python3 -m venv .venv
 
 `tests/test_command.py` covers the pure command-building functions; `tests/test_integration.py`
 renders short clips with ffmpeg and checks them with ffprobe (skipped if ffmpeg isn't installed);
-`tests/test_milkdrop.py` covers the Milkdrop pipeline (its renders are skipped until you run
-`milkdrop/build.sh`).
+`tests/test_milkdrop.py` and `tests/test_pm_render.py` cover the Milkdrop pipeline (their renders are
+skipped until you run `milkdrop/build.sh`).
 
 ## Releasing
 
