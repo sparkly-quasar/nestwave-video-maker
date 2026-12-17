@@ -14,7 +14,8 @@
  * so a preview starting at 45:00 shows the same preset the full render shows
  * at 45:00. A preset that fails to load or compile is skipped. A preset whose
  * picture is one flat colour, or all but black, for nearly all of SOLID_SECONDS
- * (a strobe that sits on black between rare flashes counts) is swapped, for the rest of its
+ * after its cross-fade in (a strobe that sits on black between rare flashes
+ * counts) is swapped, for the rest of its
  * slot, for one from further along the playlist (not one the next slots play).
  *
  * --benchmark instead times each preset at --size with a fixed test signal
@@ -33,6 +34,7 @@
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl3.h>
 #include <projectM-4/projectM.h>
+#include "pm_common.h"
 
 #include <math.h>
 #include <signal.h>
@@ -42,9 +44,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define RATE 44100
-
-static int g_failed;
 /* Frames, and --benchmark results, go here: the stdout we were started with.
  * Our own stdout is pointed at stderr, because projectM's shader translator
  * prints compile errors to stdout ("Undeclared identifier 'sampler_rand00'").
@@ -52,17 +51,6 @@ static int g_failed;
  * so ffmpeg read the colour channels out of step and the alpha channel (always
  * full) showed up as solid green, then red or blue, for the rest of the set. */
 static FILE *g_out;
-
-static void die(int code, const char *msg) {
-    fprintf(stderr, "pm_render: %s\n", msg);
-    exit(code);
-}
-
-static void on_switch_failed(const char *file, const char *message, void *user) {
-    (void)user;
-    g_failed = 1;
-    fprintf(stderr, "pm_render: skipped preset %s: %s\n", file ? file : "?", message ? message : "");
-}
 
 static void shell_quote(char *dst, size_t n, const char *src) {
     size_t j = 0;
@@ -75,97 +63,10 @@ static void shell_quote(char *dst, size_t n, const char *src) {
     dst[j] = 0;
 }
 
-typedef struct { char **items; int count, cap; } list_t;
-
-static void list_add(list_t *l, const char *s) {
-    if (l->count == l->cap) {
-        l->cap = l->cap ? l->cap * 2 : 64;
-        l->items = realloc(l->items, sizeof(char *) * (size_t)l->cap);
-        if (!l->items) die(1, "out of memory");
-    }
-    l->items[l->count++] = strdup(s);
-}
-
-static void read_playlist(list_t *l, const char *path) {
-    FILE *f = fopen(path, "r");
-    if (!f) die(1, "can't read the playlist file");
-    char line[4096];
-    while (fgets(line, sizeof line, f)) {
-        line[strcspn(line, "\r\n")] = 0;
-        if (line[0]) list_add(l, line);
-    }
-    fclose(f);
-}
-
-/* Load the preset at playlist index `first`, or the next one that loads.
- * Returns the index loaded, or -1 if every preset failed. */
-static int load_from(projectm_handle pm, list_t *presets, long first, int smooth) {
-    for (int tries = 0; tries < presets->count; tries++) {
-        int idx = (int)((first + tries) % presets->count);
-        g_failed = 0;
-        projectm_load_preset_file(pm, presets->items[idx], smooth);
-        if (!g_failed) return idx;
-    }
-    return -1;
-}
-
-#define SOLID_SECONDS 3.0  /* a flat picture this long means the preset is stuck... */
-#define SOLID_SHARE 0.9    /* ...counting it as flat if this share of those frames are */
-#define SOLID_SD 8.0       /* "flat": every channel's spread is below this (0-255), */
-#define DARK_MEAN 3.0      /* or the picture is this dark on average: >99% black */
-#define MAX_REPLACEMENTS 8 /* per slot, so a playlist of flat presets can't loop */
-
-/* One flat colour (on a 48x27 grid), or nearly all black (every 4th pixel,
- * so thin lines count)? */
-static int is_flat(const unsigned char *px, int width, int height) {
-    double lit = 0;
-    long seen = 0;
-    for (int y = 0; y < height; y += 4) {
-        const unsigned char *row = px + (size_t)y * (size_t)width * 4;
-        for (int x = 0; x < width; x += 4, seen++) lit += row[x * 4] + row[x * 4 + 1] + row[x * 4 + 2];
-    }
-    if (lit / (3.0 * (double)seen) < DARK_MEAN) return 1;
-
-    double sum[3] = {0}, sq[3] = {0};
-    int n = 0;
-    for (int gy = 0; gy < 27; gy++) {
-        int y = (int)((gy + 0.5) * height / 27);
-        for (int gx = 0; gx < 48; gx++) {
-            const unsigned char *p = px + ((size_t)y * (size_t)width + (size_t)((gx + 0.5) * width / 48)) * 4;
-            for (int ch = 0; ch < 3; ch++) {
-                sum[ch] += p[ch];
-                sq[ch] += (double)p[ch] * p[ch];
-            }
-            n++;
-        }
-    }
-    for (int ch = 0; ch < 3; ch++) {
-        double m = sum[ch] / n;
-        if (sq[ch] / n - m * m >= SOLID_SD * SOLID_SD) return 0;
-    }
-    return 1;
-}
-
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
-
-/* A fixed, music-like test signal for --benchmark: a kick on every beat at
- * 125 bpm, a bass note and some noise, so audio-reactive presets do work. */
-static void test_signal(float *pcm, long first_sample, size_t n) {
-    static unsigned int seed = 12345;
-    for (size_t i = 0; i < n; i++) {
-        double t = (double)(first_sample + (long)i) / RATE;
-        double beat = fmod(t, 0.48);
-        double kick = exp(-beat * 18) * sin(2 * M_PI * (50 + 90 * exp(-beat * 30)) * beat);
-        double bass = 0.3 * sin(2 * M_PI * 55 * t);
-        seed = seed * 1103515245u + 12345u;
-        double noise = 0.15 * ((double)(seed >> 8 & 0xffff) / 32768.0 - 1.0);
-        pcm[2 * i] = (float)(0.6 * kick + bass + noise);
-        pcm[2 * i + 1] = (float)(0.6 * kick + bass - noise);
-    }
 }
 
 static void render_one(projectm_handle pm, GLuint fbo, int width, int height, double t) {
@@ -330,6 +231,9 @@ int main(int argc, char **argv) {
     if (!pixels || !pcm) die(1, "out of memory");
     long slot = -1, decoded = 0;
     int stopped_early = 0, loaded_any = 0, replacements = 0;
+    /* Frames from here on count for the flat check: not the cross-fade into a
+     * preset, which still shows the one before (perhaps a flat one). */
+    long settled_from = 0;
     /* The last SOLID_SECONDS of frames: flat or not. */
     int window = (int)lround(SOLID_SECONDS * fps), seen = 0, flat_count = 0;
     unsigned char *flat = calloc((size_t)window, 1);
@@ -359,6 +263,7 @@ int main(int argc, char **argv) {
             memset(flat, 0, (size_t)window);
         }
         if (load) {
+            settled_from = f + (loaded_any ? lround(blend * fps) : 0);
             if (idx < 0 && !loaded_any) {
                 pclose(dec);
                 die(3, "none of the presets could be loaded");
@@ -378,10 +283,12 @@ int main(int argc, char **argv) {
         render_one(pm, fbo, width, height, t);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
         glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        int slot_in_window = seen % window, now_flat = is_flat(pixels, width, height);
-        flat_count += now_flat - flat[slot_in_window];
-        flat[slot_in_window] = (unsigned char)now_flat;
-        seen++;
+        if (f >= settled_from) {
+            int slot_in_window = seen % window, now_flat = is_flat(pixels, width, height);
+            flat_count += now_flat - flat[slot_in_window];
+            flat[slot_in_window] = (unsigned char)now_flat;
+            seen++;
+        }
         if (fwrite(pixels, 1, frame_bytes, g_out) != frame_bytes || fflush(g_out) != 0) {
             stopped_early = 1; /* the encoder went away */
             break;

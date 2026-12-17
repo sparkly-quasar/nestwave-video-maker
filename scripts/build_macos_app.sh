@@ -5,8 +5,9 @@
 #   PYTHON=/path/to/python3 scripts/build_macos_app.sh
 #
 # PyInstaller is only needed to build. The app bundles its own Python and Tk,
-# and the pm_render helper (libprojectM, for the Milkdrop visualizer) with the
-# built-in presets. ffmpeg is NOT bundled: the app finds it on PATH or in
+# the pm_render helper (libprojectM, for the Milkdrop visualizer) with the
+# built-in presets, and Nestwave Live.app (pm_live, for live mode) in
+# Contents/Helpers. ffmpeg is NOT bundled: the app finds it on PATH or in
 # Homebrew/MacPorts.
 #
 # Building pm_render needs cmake and ninja (brew install cmake ninja). To build
@@ -108,6 +109,16 @@ PLIST="$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$PLIST" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $VERSION" "$PLIST"
 /usr/libexec/PlistBuddy -c "Add :LSApplicationCategoryType string public.app-category.video" "$PLIST" 2>/dev/null || true
+# Live mode records the Mac's sound (or an audio input) from a helper this app
+# starts, so macOS asks this app for permission, with these words.
+/usr/libexec/PlistBuddy -c "Add :NSAudioCaptureUsageDescription string Live mode plays the visualizer to the music your Mac is playing." "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string Live mode plays the visualizer to the audio input you choose." "$PLIST" 2>/dev/null || true
+if [[ -z "${NESTWAVE_SKIP_MILKDROP:-}" ]]; then
+  mkdir -p "$APP/Contents/Helpers"
+  rm -rf "$APP/Contents/Helpers/Nestwave Live.app"
+  cp -R "$ROOT/build/projectm/Nestwave Live.app" "$APP/Contents/Helpers/"
+  codesign --force --sign - "$APP/Contents/Helpers/Nestwave Live.app"
+fi
 # Re-sign ad hoc after editing Info.plist; the updater verifies this signature.
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"

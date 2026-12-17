@@ -9,6 +9,7 @@ or real Milkdrop presets), which can also be laid over your image or video.
 - 720p, 1080p, 1440p or 2160p (4K); **Fit** (black bars) or **Fill** (crop)
 - Three built-in visualizers: classic LED bars + oscilloscope, constant-Q spectrum, mirrored scope
 - **Milkdrop** visualizer (macOS): classic `.milk` presets rendered with [projectM](https://github.com/projectM-visualizer/projectm), changing on a timer
+- **Live mode** (macOS): play the Milkdrop presets in a window, full screen if you like, to whatever your Mac is playing, with keys to skip, go back, lock and mark presets, and a log of every preset shown
 - **Preview** 15–30 seconds from any point in the set before committing to a full render
 - Progress bar with time left; **Cancel** deletes the partial file
 - Can be built into a double-clickable macOS app
@@ -71,6 +72,7 @@ python3 nestwave_video_maker.py
 4. **Save as**, **Resolution**, **Encoder** (Macs only: *Fast* or *Standard*), **Limit file size** (on by default; see [Output settings](#output-settings)) and **Framing** (Fit or Fill).
 5. **Preview** renders 15–30 seconds, by default from the middle of the set, and opens the result. Type a time such as `47:30` in *Preview from* to choose the section.
 6. **Make video** renders the whole set.
+7. **Go live** (macOS) opens a window that plays your Milkdrop presets to your Mac's sound right now. See [Live mode](#live-mode).
 
 ### macOS app
 
@@ -124,6 +126,9 @@ python3 nestwave_video_maker.py --audio set.wav --visualizer milkdrop --presets 
 | `--preview` | render a short preview only |
 | `--preview-length` | 15–30 seconds (default 20) |
 | `--preview-start` | where the preview starts: seconds, `mm:ss` or `h:mm:ss` (default: middle of the set) |
+| `--live` | live mode instead of a video: uses `--presets`, `--preset-seconds`, `--no-shuffle` and `--skip-slow-presets`; Ctrl-C ends it |
+| `--live-audio` | live mode: an audio input (name or UID) instead of the Mac's sound |
+| `--list-live-inputs` | list the audio inputs for `--live-audio` |
 
 With no arguments, the app opens the GUI.
 
@@ -171,7 +176,8 @@ ships inside the Mac app, and from source you build it with `milkdrop/build.sh` 
 - **Timing:** presets change every 15 s–5 min with a 2.5-second blend, in shuffled or alphabetical order.
   Presets are scheduled on the set's own clock, so a preview from 45:00 shows the preset the full
   render will show at 45:00. A preset that fails to load is skipped, and one whose picture stays a single
-  flat colour, or almost entirely black, for 3 seconds is swapped for another for the rest of its turn.
+  flat colour, or almost entirely black, for 3 seconds after its blend in is swapped for another for the
+  rest of its turn. Blends follow the video's clock, so they last 2.5 s however fast the render runs.
 - **Preset log:** each Milkdrop video gets a `<video name>.presets.txt` beside it, listing every preset
   it played and when, even when shuffled, so you can find one you liked later.
 - **MilkDrop3:** classic `.milk` presets from MilkDrop3 usually work. Presets that rely on MilkDrop3's
@@ -186,6 +192,53 @@ ships inside the Mac app, and from source you build it with `milkdrop/build.sh` 
   a third of a second per preset on an M1, about a minute for a 2-hour set at 30 s a preset. In a
   test of 60 random Cream of the Crop presets, it left out 12, the slowest drawing 4–8 frames a second. The timings are
   remembered, so the next render and any preview start straight away and pick the same presets.
+
+### Live mode
+
+**Go live** (or `--live` on the command line) opens a *Nestwave Live* window that plays your Milkdrop
+presets, with the same folder, preset length, shuffle and *Skip slow presets* settings, to the sound
+your Mac is playing right now: Rekordbox, Traktor, Music, a browser, anything. Nothing is recorded or
+saved except the log. Pick **Computer audio** (macOS 14.2 or later) or an audio input, such as an audio
+interface or mixer that your decks feed, from the menu beside the button.
+
+The first time, macOS asks to let Nestwave Video Maker record your Mac's audio (or the input). If you
+said no, or the window says no sound is coming in, allow it in **System Settings › Privacy & Security ›
+Screen & System Audio Recording** (under *System Audio Recording Only*), or **Microphone** for an
+input, then go live again.
+
+| Key | Does |
+|-----|------|
+| Space or → | next preset |
+| ← | back to the one before |
+| L | lock: stay on this preset until you press L again |
+| M | mark this preset as a favourite in the log |
+| F, or double-click | full screen (Esc leaves it) |
+| N | show preset names as they change, or not |
+| H | the list of keys |
+
+Close the window, or press **End live session**, to stop. Presets are shuffled afresh each session.
+Each one changes after its time with a 2.5-second blend. A preset that shows one flat colour or near
+black for 3 seconds while music is playing is skipped. With *Skip slow presets*, so is one that draws
+fewer than 30 frames a second on your Mac. Quiet patches don't count, since everything goes dark
+without sound.
+
+**Session log:** every session writes `Live <date> <time>.txt` to `~/Music/Nestwave Live Sessions`
+(**Session logs** opens the folder) as it goes. It lists the clock time, time into the session and name
+of every preset shown, and why one was skipped. When the session ends, it adds the presets you marked:
+
+```
+   Clock      Time  Preset
+21:30:05   0:00:00  Nestwave - Aurora.milk
+21:30:35   0:00:30  Nestwave - Night Drive.milk
+21:30:41   0:00:36  * Marked  Nestwave - Night Drive.milk
+21:31:02   0:00:57  Nestwave - Tide Pool.milk  (next)
+21:31:40   0:01:35  Nestwave - Bass Bloom.milk  (skipped ahead: stuck on one colour)
+
+Ended at 22:45:10 after 1:15:05. Presets shown: 142.
+
+Marked:
+  Nestwave - Night Drive.milk
+```
 
 ## Output settings
 
@@ -249,8 +302,9 @@ python3 -m venv .venv
 
 `tests/test_command.py` covers the pure command-building functions; `tests/test_integration.py`
 renders short clips with ffmpeg and checks them with ffprobe (skipped if ffmpeg isn't installed);
-`tests/test_milkdrop.py` and `tests/test_pm_render.py` cover the Milkdrop pipeline (their renders are
-skipped until you run `milkdrop/build.sh`).
+`tests/test_milkdrop.py` and `tests/test_pm_render.py` cover the Milkdrop pipeline and
+`tests/test_live.py` live mode (their renders are skipped until you run `milkdrop/build.sh`; live mode's
+run offscreen on a simulated clock, with no window or sound).
 
 ## Releasing
 

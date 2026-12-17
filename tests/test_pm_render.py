@@ -142,3 +142,21 @@ def test_a_preset_that_wont_load_is_skipped(audio, tmp_path):
     missing = str(tmp_path / "missing.milk")
     frames, switches = render(audio, [missing, NIGHT_DRIVE], tmp_path, duration=2)
     assert len(frames) == 60 and switches == [(0.0, "Nestwave - Night Drive.milk")]
+
+
+def test_cross_fades_follow_the_video_clock(audio, tmp_path):
+    # projectM times cross-fades by the wall clock; the patch makes them follow
+    # the frame time, so at a fast render the new preset still shows on time.
+    flat = write_preset(tmp_path / "flat.milk", *FLAT)
+    frames, switches = render(audio, [NIGHT_DRIVE, flat], tmp_path, duration=6, switch=3, blend=1)
+    assert switches == [(0.0, "Nestwave - Night Drive.milk"), (3.0, "flat.milk")]
+    assert not any(is_flat(f) for f in frames[60:90])  # Night Drive, up to the switch
+    assert all(is_flat(f) for f in frames[125:])  # faded over by 4 s (and held: one turn each)
+
+
+def test_the_preset_after_a_flat_one_is_not_blamed(audio, tmp_path):
+    # Its cross-fade in still shows the flat picture; that mustn't count against it.
+    flat = write_preset(tmp_path / "flat.milk", *FLAT)
+    aurora = os.path.join(PRESETS, "Nestwave - Aurora.milk")
+    frames, switches = render(audio, [flat, NIGHT_DRIVE, aurora], tmp_path, duration=10, blend=2.5)
+    assert [name for _, name in switches] == ["flat.milk", "Nestwave - Night Drive.milk"]

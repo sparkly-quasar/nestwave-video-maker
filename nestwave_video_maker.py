@@ -642,12 +642,12 @@ def parse_progress_seconds(line: str):
     return None
 
 
-_PRESET_SWITCH = re.compile(r"^pm_render: (\d+(?:\.\d+)?)s preset (.+)$")
+_PRESET_SWITCH = re.compile(r"^pm_(?:render|live): (\d+(?:\.\d+)?)s preset (.+)$")
 
 
 def parse_preset_switch(line: str):
-    """(set time in seconds, preset path) from pm_render's "12.00s preset X"
-    line, or None."""
+    """(time in seconds, preset path) from pm_render's or pm_live's
+    "12.00s preset X" line, or None."""
     m = _PRESET_SWITCH.match(line.rstrip("\r\n"))
     return (float(m.group(1)), m.group(2)) if m else None
 
@@ -889,6 +889,174 @@ def find_presets(folder: str):
                  if skipped else "")
         raise VideoMakerError("No Milkdrop presets (.milk files) in {}.{}".format(folder, extra))
     return found, skipped
+
+
+# Live mode ------------------------------------------------------------------
+# "Go live" opens a window (pm_live, in Nestwave Live.app) that plays the
+# Milkdrop presets to whatever the Mac is playing, or to an audio input, with
+# keys to skip, go back, lock and mark presets. It writes a log of the presets
+# shown, as they're shown, to a text file per session.
+
+LIVE_SYSTEM_AUDIO = "system"
+LIVE_SYSTEM_LABEL = "Computer audio (everything playing)"
+LIVE_KEYS_HINT = ("In the live window: Space or \u2192 next preset, \u2190 back, L lock, M mark a favourite, "
+                  "F full screen, H help. Close the window to end the session.")
+_LIVE_EXITS = {
+    1: "Live mode couldn't start.",
+    3: "None of the presets could be loaded.",
+    5: "Couldn't record the audio.",
+}
+
+
+def find_pm_live():
+    """The pm_live helper (inside Nestwave Live.app) for live mode, or None."""
+    env = os.environ.get("NESTWAVE_PM_LIVE")
+    if env:
+        return env if os.path.isfile(env) and os.access(env, os.X_OK) else None
+    if sys.platform != "darwin":
+        return None
+    inner = os.path.join("Nestwave Live.app", "Contents", "MacOS", "pm_live")
+    candidates = []
+    bundle = getattr(sys, "_MEIPASS", None)  # Contents/Frameworks inside the Mac app
+    if bundle:
+        candidates.append(os.path.join(os.path.dirname(bundle), "Helpers", inner))
+    src = _source_dir()
+    candidates += [os.path.join(src, inner), os.path.join(src, "build", "projectm", inner)]
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def default_live_log_dir() -> str:
+    return os.path.join(os.path.expanduser("~"), "Music", "Nestwave Live Sessions")
+
+
+def live_log_path(folder: str, when=None) -> str:
+    """"Live 2026-12-17 21.30.txt" in `folder`, numbered if that's taken."""
+    stamp = time.strftime("%Y-%m-%d %H.%M", time.localtime(when if when is not None else time.time()))
+    path = os.path.join(folder, "Live {}.txt".format(stamp))
+    n = 2
+    while os.path.exists(path):
+        path = os.path.join(folder, "Live {} ({}).txt".format(stamp, n))
+        n += 1
+    return path
+
+
+def parse_live_inputs(text: str):
+    """[(uid, name)] from `pm_live --list-inputs`. Pure."""
+    inputs = []
+    for line in text.splitlines():
+        uid, sep, name = line.partition("\t")
+        if sep and uid.strip():
+            inputs.append((uid, name.strip() or uid))
+    return inputs
+
+
+def list_live_inputs(pm_live: str):
+    """The Mac's audio inputs, as [(uid, name)]; [] if they can't be listed."""
+    try:
+        out = subprocess.run([pm_live, "--list-inputs"], capture_output=True, text=True, timeout=10,
+                             **_subprocess_kwargs()).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_live_inputs(out)
+
+
+def build_live_command(pm_live, playlist, log, preset_seconds=DEFAULT_PRESET_SECONDS,
+                       audio=LIVE_SYSTEM_AUDIO, audio_name=None, presets_dir=None, skip_slow=False,
+                       blend=MILKDROP_BLEND_SECONDS) -> list:
+    """pm_live argument list. Pure."""
+    cmd = [pm_live, "--playlist", playlist, "--log", log,
+           "--switch", "{:g}".format(float(preset_seconds)), "--blend", "{:g}".format(float(blend)),
+           "--mesh", "{}x{}".format(*MILKDROP_MESH), "--audio", audio]
+    if audio_name:
+        cmd += ["--audio-name", audio_name]
+    if presets_dir:
+        cmd += ["--presets-dir", presets_dir, "--textures", presets_dir]
+    if skip_slow:
+        cmd.append("--skip-slow")
+    return cmd
+
+
+class LiveSession:
+    """One live window: started at once, ended by closing the window or stop().
+
+    Presets are shuffled afresh each session (or alphabetical without shuffle).
+    `on_preset(name)` is called, from a background thread, as each one shows."""
+
+    def __init__(self, presets_dir=None, preset_seconds=DEFAULT_PRESET_SECONDS, shuffle=True,
+                 skip_slow=False, audio=LIVE_SYSTEM_AUDIO, audio_name=None, log_dir=None,
+                 on_preset=None, pm_live=None):
+        self.pm_live = pm_live or find_pm_live()
+        if not self.pm_live:
+            raise VideoMakerError("Live mode isn't available in this copy of the app (pm_live is missing).")
+        folder = presets_dir or bundled_presets_dir()
+        presets = order_presets(find_presets(folder)[0], shuffle, "live {}".format(time.time()))
+        log_dir = log_dir or default_live_log_dir()
+        os.makedirs(log_dir, exist_ok=True)
+        self.log = live_log_path(log_dir)
+        fd, self.playlist = tempfile.mkstemp(prefix="nestwave-live-", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(presets) + "\n")
+        self.presets_dir = folder
+        self.shown = 0
+        self._errors = []
+        cmd = build_live_command(self.pm_live, self.playlist, self.log, preset_seconds, audio,
+                                 audio_name, folder, skip_slow)
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE, **_subprocess_kwargs())
+        except OSError:
+            os.remove(self.playlist)
+            raise
+        self._reader = threading.Thread(target=self._read, args=(on_preset,), daemon=True)
+        self._reader.start()
+
+    def _read(self, on_preset):
+        for raw in self.proc.stderr:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            switch = parse_preset_switch(line)
+            if switch:
+                self.shown += 1
+                if on_preset:
+                    name = os.path.relpath(switch[1], self.presets_dir) \
+                        if switch[1].startswith(self.presets_dir + os.sep) else os.path.basename(switch[1])
+                    on_preset(name)
+            elif line.startswith("pm_live: ") and "skipped preset" not in line:
+                self._errors = (self._errors + [line[len("pm_live: "):]])[-5:]
+
+    def running(self) -> bool:
+        return self.proc.poll() is None
+
+    def stop(self, timeout: float = 5) -> None:
+        """End the session as closing its window would (the log gets its summary)."""
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+    def wait(self) -> int:
+        code = self.proc.wait()
+        self._reader.join(timeout=5)
+        try:
+            os.remove(self.playlist)
+        except OSError:
+            pass
+        return code
+
+    def error(self, code: int):
+        """What went wrong, for a non-zero exit code; None if nothing did."""
+        if code in (0, -signal.SIGTERM):
+            return None
+        detail = self._errors[-1] if self._errors else ""
+        if detail == "no sound yet":
+            detail = ""
+        base = _LIVE_EXITS.get(code, "Live mode stopped unexpectedly (exit code {}).".format(code))
+        return base + ("\n\n" + detail[0].upper() + detail[1:] + "." if detail else "")
 
 
 def probe_duration(path: str, ffprobe: str = "ffprobe") -> float:
@@ -1593,6 +1761,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preview-start", metavar="TIME",
                         help="where the preview starts: seconds, mm:ss or h:mm:ss "
                         "(default: the middle of the set)")
+    parser.add_argument("--live", action="store_true",
+                        help="live mode: play the Milkdrop presets (--presets, --preset-seconds, --no-shuffle, "
+                             "--skip-slow-presets) in a window to the computer's sound, logging the presets "
+                             "shown; Ctrl-C or closing the window ends it")
+    parser.add_argument("--live-audio", metavar="INPUT",
+                        help="live mode: record this audio input (name or UID, see --list-live-inputs) "
+                             "instead of the computer's sound")
+    parser.add_argument("--list-live-inputs", action="store_true", help="list the audio inputs for --live-audio")
     parser.add_argument("--check-update", action="store_true",
                         help="check GitHub for a newer release and exit")
     parser.add_argument("--update", action="store_true",
@@ -1625,11 +1801,53 @@ def run_update_cli(install: bool) -> int:
     return 0
 
 
+def run_live_cli(args, parser) -> int:
+    pm_live = find_pm_live()
+    if not pm_live:
+        sys.stderr.write("Live mode needs pm_live (milkdrop/build.sh builds it; macOS only).\n")
+        return 1
+    inputs = list_live_inputs(pm_live)
+    if args.list_live_inputs:
+        for uid, name in inputs:
+            print("{}\t{}".format(name, uid))
+        return 0
+    audio, audio_name = LIVE_SYSTEM_AUDIO, "Computer audio"
+    if args.live_audio:
+        match = [(uid, name) for uid, name in inputs if args.live_audio in (uid, name)]
+        if not match:
+            parser.error("no audio input called {!r} (see --list-live-inputs)".format(args.live_audio))
+        audio, audio_name = match[0]
+    try:
+        seconds = check_preset_seconds(args.preset_seconds)
+        session = LiveSession(args.presets, seconds, not args.no_shuffle, args.skip_slow_presets, audio,
+                              audio_name, on_preset=lambda name: print("Now: " + name, flush=True),
+                              pm_live=pm_live)
+    except ValueError as exc:
+        parser.error(str(exc))
+    except VideoMakerError as exc:
+        sys.stderr.write("{}\n".format(exc))
+        return 1
+    print("Live. Logging the presets to {}".format(session.log), flush=True)
+    try:
+        code = session.wait()
+    except KeyboardInterrupt:
+        session.stop()
+        code = session.wait()
+    error = session.error(code)
+    if error:
+        sys.stderr.write(error + "\n")
+        return 1
+    print("Session ended: {} presets shown. Log: {}".format(session.shown, session.log))
+    return 0
+
+
 def run_cli(argv) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.check_update or args.update:
         return run_update_cli(install=args.update)
+    if args.live or args.list_live_inputs:
+        return run_live_cli(args, parser)
     required = ("audio", "out") if args.visualizer else ("audio", "visual", "out")
     missing = ["--" + n for n in required if not getattr(args, n)]
     if missing:
@@ -1733,6 +1951,10 @@ class App:
         self.encode_started = None
         self.auto_update = tk.BooleanVar(value=self.settings.get("auto_update_check", True))
         self.update_busy = False
+        self.pm_live_path = find_pm_live()
+        self.live = None  # the LiveSession while live
+        self.live_inputs = {LIVE_SYSTEM_LABEL: LIVE_SYSTEM_AUDIO}
+        self.live_input = tk.StringVar(value=LIVE_SYSTEM_LABEL)
 
         self._build()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -1796,12 +2018,26 @@ class App:
         hint.grid(row=4, column=1, columnspan=2, sticky="w", pady=(0, 6))
         self.milkdrop_widgets.append(hint)
 
-        file_row(5, self.visual_label, self.visual, self.choose_visual)
-        file_row(6, "Save as", self.out, self.choose_out, "Save as…")
+        # Live mode: the same presets, played to the Mac's sound in a window.
+        if self.pm_live_path:
+            live_label = ttk.Label(frame, text="Live")
+            live_label.grid(row=5, column=0, sticky="w", pady=4)
+            live = ttk.Frame(frame)
+            live.grid(row=5, column=1, columnspan=2, sticky="w", pady=4)
+            self.live_input_box = ttk.Combobox(live, textvariable=self.live_input, state="readonly", width=34,
+                                               postcommand=self._refresh_live_inputs)
+            self.live_input_box.pack(side="left")
+            self.live_btn = ttk.Button(live, text="Go live", command=self.toggle_live)
+            self.live_btn.pack(side="left", padx=(8, 0))
+            ttk.Button(live, text="Session logs", command=self.open_live_logs).pack(side="left", padx=(8, 0))
+            self._refresh_live_inputs()
 
-        ttk.Label(frame, text="Resolution").grid(row=7, column=0, sticky="w", pady=4)
+        file_row(6, self.visual_label, self.visual, self.choose_visual)
+        file_row(7, "Save as", self.out, self.choose_out, "Save as…")
+
+        ttk.Label(frame, text="Resolution").grid(row=8, column=0, sticky="w", pady=4)
         res_row = ttk.Frame(frame)
-        res_row.grid(row=7, column=1, columnspan=2, sticky="w", pady=4)
+        res_row.grid(row=8, column=1, columnspan=2, sticky="w", pady=4)
         ttk.Combobox(res_row, textvariable=self.res, values=list(RES_LABELS), state="readonly",
                      width=26).pack(side="left")
         if self.hardware_ok:  # otherwise x264 is the only choice
@@ -1811,15 +2047,15 @@ class App:
         ttk.Checkbutton(res_row, text="Limit file size", variable=self.size_limit).pack(
             side="left", padx=(14, 0))
 
-        ttk.Label(frame, text="Framing").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="Framing").grid(row=9, column=0, sticky="w", pady=4)
         framing = ttk.Frame(frame)
-        framing.grid(row=8, column=1, columnspan=2, sticky="w", pady=4)
+        framing.grid(row=9, column=1, columnspan=2, sticky="w", pady=4)
         ttk.Radiobutton(framing, text="Fit (black bars)", variable=self.fill, value=False).pack(side="left")
         ttk.Radiobutton(framing, text="Fill (crop)", variable=self.fill, value=True).pack(side="left", padx=(16, 0))
 
-        ttk.Label(frame, text="Preview").grid(row=9, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="Preview").grid(row=10, column=0, sticky="w", pady=4)
         prev = ttk.Frame(frame)
-        prev.grid(row=9, column=1, columnspan=2, sticky="w", pady=4)
+        prev.grid(row=10, column=1, columnspan=2, sticky="w", pady=4)
         length = ttk.Combobox(prev, textvariable=self.preview_len, values=[str(n) for n in PREVIEW_LENGTHS],
                               state="readonly", width=4)
         length.pack(side="left")
@@ -1829,12 +2065,12 @@ class App:
         ttk.Label(prev, text="mm:ss (blank = middle of the set)", foreground="gray").pack(side="left", padx=(6, 0))
 
         ttk.Progressbar(frame, variable=self.progress, maximum=100.0, mode="determinate").grid(
-            row=10, column=0, columnspan=3, sticky="ew", pady=(14, 4))
+            row=11, column=0, columnspan=3, sticky="ew", pady=(14, 4))
         ttk.Label(frame, textvariable=self.status, wraplength=600).grid(
-            row=11, column=0, columnspan=3, sticky="w")
+            row=12, column=0, columnspan=3, sticky="w")
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=12, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        buttons.grid(row=13, column=0, columnspan=3, sticky="e", pady=(14, 0))
         self.preview_btn = ttk.Button(buttons, command=lambda: self.start(True))
         self._update_preview_label()
         self.make_btn = ttk.Button(buttons, text="Make video", command=lambda: self.start(False))
@@ -1843,9 +2079,9 @@ class App:
         self.make_btn.pack(side="left", padx=8)
         self.cancel_btn.pack(side="left")
 
-        ttk.Separator(frame).grid(row=13, column=0, columnspan=3, sticky="ew", pady=(14, 8))
+        ttk.Separator(frame).grid(row=14, column=0, columnspan=3, sticky="ew", pady=(14, 8))
         footer = ttk.Frame(frame)
-        footer.grid(row=14, column=0, columnspan=3, sticky="ew")
+        footer.grid(row=15, column=0, columnspan=3, sticky="ew")
         ttk.Label(footer, text="v" + __version__, foreground="gray").pack(side="left")
         self.update_btn = ttk.Button(footer, text="Check for updates",
                                      command=lambda: self._start_update_check(manual=True))
@@ -1865,6 +2101,78 @@ class App:
                 widget.grid()
             else:
                 widget.grid_remove()
+
+    # live mode ------------------------------------------------------------
+
+    def _refresh_live_inputs(self):
+        inputs = {LIVE_SYSTEM_LABEL: LIVE_SYSTEM_AUDIO}
+        for uid, name in list_live_inputs(self.pm_live_path):
+            label = name if name not in inputs else "{} ({})".format(name, uid)
+            inputs[label] = uid
+        self.live_inputs = inputs
+        self.live_input_box.configure(values=list(inputs))
+        if self.live_input.get() not in inputs:
+            self.live_input.set(LIVE_SYSTEM_LABEL)
+        saved = self.settings.get("live_audio")
+        if saved and self.live_input.get() == LIVE_SYSTEM_LABEL:
+            for label, uid in inputs.items():
+                if uid == saved:
+                    self.live_input.set(label)
+
+    def open_live_logs(self):
+        folder = default_live_log_dir()
+        os.makedirs(folder, exist_ok=True)
+        open_path(folder)
+
+    def toggle_live(self):
+        if self.live is not None:
+            self.live_btn.state(["disabled"])
+            threading.Thread(target=self.live.stop, daemon=True).start()
+            return
+        if self.worker is not None and not messagebox.askyesno(
+                APP_NAME, "A video is being made. Going live at the same time will slow it down.\n\n"
+                          "Go live anyway?", parent=self.root):
+            return
+        label = self.live_input.get()
+        audio = self.live_inputs.get(label, LIVE_SYSTEM_AUDIO)
+        try:
+            folder = self.presets_dir.get().strip()
+            seconds = check_preset_seconds(self.preset_seconds.get())
+            self.settings.update(milkdrop_presets=folder, milkdrop_preset_seconds=seconds,
+                                 milkdrop_shuffle=bool(self.shuffle.get()),
+                                 milkdrop_skip_slow=bool(self.skip_slow.get()), live_audio=audio)
+            save_settings(self.settings)
+            self.live = LiveSession(folder or None, seconds, bool(self.shuffle.get()), bool(self.skip_slow.get()),
+                                    audio, "Computer audio" if audio == LIVE_SYSTEM_AUDIO else label,
+                                    on_preset=lambda name: self.events.put(("live-preset", name)),
+                                    pm_live=self.pm_live_path)
+        except (VideoMakerError, ValueError, OSError) as exc:
+            self.live = None
+            messagebox.showerror("Couldn't go live", str(exc), parent=self.root)
+            return
+        session = self.live
+        threading.Thread(target=lambda: self.events.put(("live-ended", session, session.wait())),
+                         daemon=True).start()
+        self.live_btn.configure(text="End live session")
+        if self.worker is None:
+            self.status.set("Live. " + LIVE_KEYS_HINT)
+
+    def _handle_live(self, event):
+        if event[0] == "live-preset":
+            if self.worker is None and self.live is not None:
+                self.status.set("Live: {}.  {}".format(event[1], LIVE_KEYS_HINT))
+            return
+        _, session, code = event
+        if session is self.live:
+            self.live = None
+        self.live_btn.configure(text="Go live")
+        self.live_btn.state(["!disabled"])
+        error = session.error(code)
+        if self.worker is None:
+            self.status.set("Live session ended: {} preset{} shown. Log: {}".format(
+                session.shown, "" if session.shown == 1 else "s", session.log))
+        if error:
+            messagebox.showerror("Live mode", error, parent=self.root)
 
     def choose_presets(self):
         path = filedialog.askdirectory(title="Choose a folder of Milkdrop presets (.milk)",
@@ -2187,6 +2495,9 @@ class App:
         if kind.startswith("update-"):
             self._handle_update(event)
             return
+        if kind.startswith("live-"):
+            self._handle_live(event)
+            return
         took = format_hms(time.monotonic() - self.started)
         self._finish()
         if kind == "done":
@@ -2216,6 +2527,8 @@ class App:
                 return
             self.cancel_event.set()
             self.worker.join(timeout=10)
+        if self.live is not None:  # ends the session; its log gets its summary
+            self.live.stop()
         self.root.destroy()
 
 

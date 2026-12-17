@@ -24,10 +24,37 @@ index 0a061f7..acd7246 100644
  } // extern "C"
  #endif
 diff --git a/src/libprojectM/ProjectM.cpp b/src/libprojectM/ProjectM.cpp
-index 88fa014..a210105 100644
+index 88fa014..094f9cc 100644
 --- a/src/libprojectM/ProjectM.cpp
 +++ b/src/libprojectM/ProjectM.cpp
-@@ -99,6 +99,7 @@ void ProjectM::RenderFrame()
+@@ -21,6 +21,8 @@
+ 
+ #include "ProjectM.hpp"
+ 
++#include <chrono>
++
+ #include "Preset.hpp"
+ #include "PresetFactoryManager.hpp"
+ #include "TimeKeeper.hpp"
+@@ -34,6 +36,17 @@
+ 
+ namespace libprojectM {
+ 
++// Cross-fades follow the caller's frame time when one is set (offline
++// rendering), so they last as long in the video however fast it renders.
++static auto TransitionSeconds(double userFrameTime) -> double
++{
++    if (userFrameTime >= 0.0)
++    {
++        return userFrameTime;
++    }
++    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
++}
++
+ ProjectM::ProjectM()
+     : m_presetFactoryManager(std::make_unique<PresetFactoryManager>())
+ {
+@@ -99,6 +112,7 @@ void ProjectM::RenderFrame()
      }
  
      // Update FPS and other timer values.
@@ -35,7 +62,16 @@ index 88fa014..a210105 100644
      m_timeKeeper->UpdateTimers();
  
      // Update and retrieve audio data
-@@ -167,7 +168,7 @@ void ProjectM::RenderFrame()
+@@ -150,7 +164,7 @@ void ProjectM::RenderFrame()
+ 
+     if (m_transition != nullptr && m_transitioningPreset != nullptr)
+     {
+-        if (m_transition->IsDone())
++        if (m_transition->IsDone(TransitionSeconds(m_frameTime)))
+         {
+             m_activePreset = std::move(m_transitioningPreset);
+             m_transitioningPreset.reset();
+@@ -167,7 +181,7 @@ void ProjectM::RenderFrame()
      m_activePreset->RenderFrame(audioData, renderContext);
  
      // ToDo: Allow external apps to provide a custom target framebuffer.
@@ -44,6 +80,24 @@ index 88fa014..a210105 100644
      glViewport(0, 0, renderContext.viewportSizeX, renderContext.viewportSizeY);
  
  #ifdef USE_GLES
+@@ -180,7 +194,7 @@ void ProjectM::RenderFrame()
+ 
+     if (m_transition != nullptr && m_transitioningPreset != nullptr)
+     {
+-        m_transition->Draw(*m_activePreset, *m_transitioningPreset, renderContext, audioData);
++        m_transition->Draw(*m_activePreset, *m_transitioningPreset, renderContext, audioData, TransitionSeconds(m_frameTime));
+     }
+     else
+     {
+@@ -264,7 +278,7 @@ void ProjectM::StartPresetTransition(std::unique_ptr<Preset>&& preset, bool hard
+     {
+         m_transitioningPreset = std::move(preset);
+         m_timeKeeper->StartSmoothing();
+-        m_transition = std::make_unique<Renderer::PresetTransition>(m_transitionShaderManager->RandomTransition(), m_softCutDuration);
++        m_transition = std::make_unique<Renderer::PresetTransition>(m_transitionShaderManager->RandomTransition(), m_softCutDuration, TransitionSeconds(m_frameTime));
+     }
+ }
+ 
 diff --git a/src/libprojectM/ProjectM.hpp b/src/libprojectM/ProjectM.hpp
 index b84e293..9d423d1 100644
 --- a/src/libprojectM/ProjectM.hpp
@@ -100,6 +154,120 @@ index d58f123..a0eb701 100644
  void projectm_set_beat_sensitivity(projectm_handle instance, float sensitivity)
  {
      auto projectMInstance = handle_to_instance(instance);
+diff --git a/src/libprojectM/Renderer/PresetTransition.cpp b/src/libprojectM/Renderer/PresetTransition.cpp
+index 2a27f00..909f08e 100644
+--- a/src/libprojectM/Renderer/PresetTransition.cpp
++++ b/src/libprojectM/Renderer/PresetTransition.cpp
+@@ -11,9 +11,11 @@ namespace Renderer {
+ 
+ constexpr double PI = 3.14159265358979323846;
+ 
+-PresetTransition::PresetTransition(const std::shared_ptr<Shader>& transitionShader, double durationSeconds)
++PresetTransition::PresetTransition(const std::shared_ptr<Shader>& transitionShader, double durationSeconds, double startSeconds)
+     : m_transitionShader(transitionShader)
+     , m_durationSeconds(durationSeconds)
++    , m_startSeconds(startSeconds)
++    , m_lastFrameSeconds(startSeconds)
+ {
+     std::mt19937 rand32(m_randomDevice());
+     m_staticRandomValues = {rand32(), rand32(), rand32(), rand32()};
+@@ -33,16 +35,17 @@ void PresetTransition::InitVertexAttrib()
+     glBufferData(GL_ARRAY_BUFFER, sizeof(points), points.data(), GL_STATIC_DRAW);
+ }
+ 
+-auto PresetTransition::IsDone() const -> bool
++auto PresetTransition::IsDone(double nowSeconds) const -> bool
+ {
+-    const auto secondsSinceStart = std::chrono::duration<double>(std::chrono::system_clock::now() - m_transitionStartTime).count();
++    const auto secondsSinceStart = nowSeconds - m_startSeconds;
+     return m_durationSeconds <= 0.0 || secondsSinceStart >= m_durationSeconds;
+ }
+ 
+ void PresetTransition::Draw(const Preset& oldPreset,
+                             const Preset& newPreset,
+                             const RenderContext& context,
+-                            const libprojectM::Audio::FrameAudioData& audioData)
++                            const libprojectM::Audio::FrameAudioData& audioData,
++                            double nowSeconds)
+ {
+     using namespace std::chrono_literals;
+ 
+@@ -54,7 +57,7 @@ void PresetTransition::Draw(const Preset& oldPreset,
+     std::mt19937 rand32(m_randomDevice());
+ 
+     // Calculate progress values
+-    const auto secondsSinceStart = std::chrono::duration<double>(std::chrono::system_clock::now() - m_transitionStartTime).count();
++    const auto secondsSinceStart = nowSeconds - m_startSeconds;
+ 
+     // If duration is zero,
+     double linearProgress{1.0};
+@@ -81,7 +84,7 @@ void PresetTransition::Draw(const Preset& oldPreset,
+                                                             m_durationSeconds});
+ 
+     m_transitionShader->SetUniformFloat2("timeParams", {secondsSinceStart,
+-                                                        std::chrono::duration<float>(std::chrono::system_clock::now() - m_lastFrameTime).count()});
++                                                        static_cast<float>(nowSeconds - m_lastFrameSeconds)});
+ 
+     m_transitionShader->SetUniformInt4("iRandStatic", m_staticRandomValues);
+ 
+@@ -130,7 +133,7 @@ void PresetTransition::Draw(const Preset& oldPreset,
+     Shader::Unbind();
+ 
+     // Update last frame time.
+-    m_lastFrameTime = std::chrono::system_clock::now();
++    m_lastFrameSeconds = nowSeconds;
+ }
+ 
+ } // namespace Renderer
+diff --git a/src/libprojectM/Renderer/PresetTransition.hpp b/src/libprojectM/Renderer/PresetTransition.hpp
+index 2623324..d60e9d2 100644
+--- a/src/libprojectM/Renderer/PresetTransition.hpp
++++ b/src/libprojectM/Renderer/PresetTransition.hpp
+@@ -22,15 +22,16 @@ class PresetTransition : public RenderItem
+ public:
+     PresetTransition() = delete;
+ 
+-    explicit PresetTransition(const std::shared_ptr<Shader>& transitionShader, double durationSeconds);
++    explicit PresetTransition(const std::shared_ptr<Shader>& transitionShader, double durationSeconds, double startSeconds);
+ 
+     void InitVertexAttrib() override;
+ 
+     /**
+      * @brief Returns true if the transition is done.
++     * @param nowSeconds The current time on the clock passed to the constructor.
+      * @return false if the transition is still in progress, true if it's done.
+      */
+-    auto IsDone() const -> bool;
++    auto IsDone(double nowSeconds) const -> bool;
+ 
+     /**
+      * @brief Updates the transition variables and renders the shader quad to the current FBO.
+@@ -38,11 +39,13 @@ public:
+      * @param newPreset A reference to the new (fading in) preset.
+      * @param context The rendering context used to render the presets.
+      * @param audioData Current audio data and beat detection values.
++     * @param nowSeconds The current time on the clock passed to the constructor.
+      */
+     void Draw(const Preset& oldPreset,
+               const Preset& newPreset,
+               const RenderContext& context,
+-              const libprojectM::Audio::FrameAudioData& audioData);
++              const libprojectM::Audio::FrameAudioData& audioData,
++              double nowSeconds);
+ 
+ private:
+     std::vector<std::string> m_noiseTextureNames{"noise_lq",
+@@ -60,8 +63,8 @@ private:
+     std::shared_ptr<Sampler> m_presetSampler{std::make_shared<Sampler>(GL_CLAMP_TO_EDGE, GL_LINEAR)}; //!< Sampler for preset textures. Uses bilinear interpolation and no repeat.
+ 
+     double m_durationSeconds{3.0};                                                                              //!< Transition duration in seconds.
+-    std::chrono::time_point<std::chrono::system_clock> m_transitionStartTime{std::chrono::system_clock::now()}; //!< Start time of this transition. Duration is measured from this point.
+-    std::chrono::time_point<std::chrono::system_clock> m_lastFrameTime{std::chrono::system_clock::now()};       //!< Time when the previous frame was rendered.
++    double m_startSeconds{0.0};     //!< Start time of this transition (on the caller's clock: the frame time when rendering offline).
++    double m_lastFrameSeconds{0.0}; //!< Time when the previous frame was rendered.
+ 
+     glm::ivec4 m_staticRandomValues{}; //!< Four random integers, remaining static during the whole transition.
+ 
 diff --git a/src/libprojectM/TimeKeeper.cpp b/src/libprojectM/TimeKeeper.cpp
 index 612b0ab..f4ae698 100644
 --- a/src/libprojectM/TimeKeeper.cpp
