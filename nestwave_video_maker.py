@@ -250,6 +250,14 @@ ALL_VISUALIZERS = dict(VISUALIZERS)
 ALL_VISUALIZERS[MILKDROP] = ("Milkdrop (projectM presets)", None)
 MILKDROP_MAX_SIZE = (1920, 1080)  # rendered at most at 1080p, then upscaled
 DEFAULT_PRESET_SECONDS = 30
+# Limit flashing (Milkdrop): no part of the picture may get brighter or darker
+# faster than this (linear luminance, 0-1, per second); see milkdrop/pm_flash.h.
+# "limit" keeps repeated flashes under the photosensitivity guideline (WCAG
+# 2.3.1: at most 3 a second), checked with scripts/flash_check.py.
+FLASH_LIMITS = {"limit": 0.6, "more": 0.3, "off": 0.0}
+DEFAULT_FLASH_LIMIT = "limit"
+FLASH_LABELS = {"Limit flashing (recommended)": "limit", "Limit flashing more": "more",
+                "Don't limit flashing": "off"}
 PRESET_SECONDS_CHOICES = (15, 30, 60, 120, 300)
 MILKDROP_BLEND_SECONDS = 2.5
 # Per-pixel preset equations run on the CPU once per mesh point per frame;
@@ -281,6 +289,52 @@ def milkdrop_render_size(width: int, height: int):
     if height <= MILKDROP_MAX_SIZE[1]:
         return width, height
     return MILKDROP_MAX_SIZE
+
+
+def flash_rate(limit) -> float:
+    """--flash-rate for a FLASH_LIMITS key (None: the default); 0 = off."""
+    limit = DEFAULT_FLASH_LIMIT if limit is None else limit
+    if limit not in FLASH_LIMITS:
+        raise ValueError("Flashing must be one of: {}".format(", ".join(FLASH_LIMITS)))
+    return FLASH_LIMITS[limit]
+
+
+def favourites_path() -> str:
+    """favourites.txt beside the settings: one full preset path per line,
+    written by the app and by the live window (M)."""
+    return os.path.join(os.path.dirname(settings_path()), "favourites.txt")
+
+
+def load_favourites(path=None):
+    """The favourite presets, in the order they were added, without repeats."""
+    try:
+        with open(path or favourites_path(), encoding="utf-8") as fh:
+            lines = [line.rstrip("\r\n") for line in fh]
+    except OSError:
+        return []
+    seen, favs = set(), []
+    for line in lines:
+        if line and line not in seen:
+            seen.add(line)
+            favs.append(line)
+    return favs
+
+
+def save_favourites(favs, path=None) -> None:
+    path = path or favourites_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        fh.write("".join(f + "\n" for f in favs))
+    os.replace(path + ".tmp", path)
+
+
+def favourite_presets(path=None):
+    """The favourites that are still there, for "Favourites only"."""
+    favs = [f for f in load_favourites(path) if os.path.isfile(f)]
+    if not favs:
+        raise VideoMakerError("You have no favourite presets yet. Press M in the live window to add the "
+                              "one playing, or add some with Favourites….")
+    return favs
 
 
 def check_preset_seconds(seconds) -> float:
@@ -446,7 +500,7 @@ def _run_benchmark(cmd, speeds, size, checked, kept, needed, on_status, cancel_e
 
 def build_milkdrop_command(pm_render, ffmpeg, audio, playlist, start, duration, size,
                            preset_seconds=DEFAULT_PRESET_SECONDS, blend=MILKDROP_BLEND_SECONDS,
-                           textures=None) -> list:
+                           textures=None, flash=0.0) -> list:
     """pm_render argument list: raw RGBA frames of `size` on stdout. Pure."""
     cmd = [
         pm_render, "--ffmpeg", ffmpeg, "--audio", audio,
@@ -457,6 +511,8 @@ def build_milkdrop_command(pm_render, ffmpeg, audio, playlist, start, duration, 
     ]
     if textures:
         cmd += ["--textures", textures]
+    if flash:
+        cmd += ["--flash-rate", "{:g}".format(float(flash))]
     return cmd
 
 
@@ -899,7 +955,7 @@ def find_presets(folder: str):
 
 LIVE_SYSTEM_AUDIO = "system"
 LIVE_SYSTEM_LABEL = "Computer audio (everything playing)"
-LIVE_KEYS_HINT = ("In the live window: Space or \u2192 next preset, \u2190 back, L lock, M mark a favourite, "
+LIVE_KEYS_HINT = ("In the live window: Space or \u2192 next preset, \u2190 back, L lock, M favourite, "
                   "F full screen, H help. Close the window to end the session.")
 _LIVE_EXITS = {
     1: "Live mode couldn't start.",
@@ -965,7 +1021,7 @@ def list_live_inputs(pm_live: str):
 
 def build_live_command(pm_live, playlist, log, preset_seconds=DEFAULT_PRESET_SECONDS,
                        audio=LIVE_SYSTEM_AUDIO, audio_name=None, presets_dir=None, skip_slow=False,
-                       blend=MILKDROP_BLEND_SECONDS) -> list:
+                       blend=MILKDROP_BLEND_SECONDS, favourites=None, flash=0.0) -> list:
     """pm_live argument list. Pure."""
     cmd = [pm_live, "--playlist", playlist, "--log", log,
            "--switch", "{:g}".format(float(preset_seconds)), "--blend", "{:g}".format(float(blend)),
@@ -976,6 +1032,10 @@ def build_live_command(pm_live, playlist, log, preset_seconds=DEFAULT_PRESET_SEC
         cmd += ["--presets-dir", presets_dir, "--textures", presets_dir]
     if skip_slow:
         cmd.append("--skip-slow")
+    if favourites:
+        cmd += ["--favorites", favourites]
+    if flash:
+        cmd += ["--flash-rate", "{:g}".format(float(flash))]
     return cmd
 
 
@@ -987,12 +1047,17 @@ class LiveSession:
 
     def __init__(self, presets_dir=None, preset_seconds=DEFAULT_PRESET_SECONDS, shuffle=True,
                  skip_slow=False, audio=LIVE_SYSTEM_AUDIO, audio_name=None, log_dir=None,
-                 on_preset=None, pm_live=None):
+                 on_preset=None, pm_live=None, flash_limit=None, favourites_only=False,
+                 favourites=None):
         self.pm_live = pm_live or find_pm_live()
         if not self.pm_live:
             raise VideoMakerError("Live mode isn't available in this copy of the app (pm_live is missing).")
         folder = presets_dir or bundled_presets_dir()
-        presets = order_presets(find_presets(folder)[0], shuffle, "live {}".format(time.time()))
+        favourites = favourites or favourites_path()
+        found = favourite_presets(favourites) if favourites_only else find_presets(folder)[0]
+        presets = order_presets(found, shuffle, "live {}".format(time.time()))
+        flash = flash_rate(flash_limit)
+        os.makedirs(os.path.dirname(favourites), exist_ok=True)
         log_dir = log_dir or default_live_log_dir()
         os.makedirs(log_dir, exist_ok=True)
         self.log = live_log_path(log_dir)
@@ -1003,7 +1068,7 @@ class LiveSession:
         self.shown = 0
         self._errors = []
         cmd = build_live_command(self.pm_live, self.playlist, self.log, preset_seconds, audio,
-                                 audio_name, folder, skip_slow)
+                                 audio_name, folder, skip_slow, favourites=favourites, flash=flash)
         try:
             self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.PIPE, **_subprocess_kwargs())
@@ -1322,6 +1387,8 @@ def make_video(
     skip_slow=False,
     on_status=None,
     size_limit=True,
+    flash_limit=None,
+    favourites_only=False,
 ) -> float:
     """Render the video. Writes to <out>.part and renames on success, so a
     cancelled or failed render never leaves a partial file (or clobbers an
@@ -1339,7 +1406,11 @@ def make_video(
     only); `on_status(text)` reports that check's progress.
 
     `size_limit` caps the bitrate of busy scenes (see SIZE_LIMITS); turn it
-    off for the largest, highest-quality file."""
+    off for the largest, highest-quality file.
+
+    `flash_limit` ("limit", the default, "more" or "off") limits how fast the
+    Milkdrop picture may flash; `favourites_only` plays only the favourite
+    presets (see favourites_path)."""
     ffmpeg, ffprobe = require_ffmpeg()
     style = normalize_visualizer(visualizer)
     encoder = resolve_encoder(encoder, ffmpeg)
@@ -1351,7 +1422,9 @@ def make_video(
         presets_dir = presets_dir or bundled_presets_dir()
         if not presets_dir:
             raise VideoMakerError("Choose a folder of Milkdrop presets (.milk files).")
-        presets = order_presets(find_presets(presets_dir)[0], shuffle, os.path.basename(audio))
+        found = favourite_presets() if favourites_only else find_presets(presets_dir)[0]
+        presets = order_presets(found, shuffle, os.path.basename(audio))
+        flash = flash_rate(flash_limit)
     for label, path in (("Audio", audio), ("Visual", visual)):
         if label == "Visual" and not visual and visualizer:
             continue  # background is optional with a visualizer
@@ -1393,7 +1466,7 @@ def make_video(
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write("\n".join(presets) + "\n")
             producer = build_milkdrop_command(pm_render, ffmpeg, audio, playlist, start, total, size,
-                                              preset_seconds, textures=presets_dir)
+                                              preset_seconds, textures=presets_dir, flash=flash)
         cleanup = (part, playlist)
         if on_encoder:
             on_encoder(encoder)
@@ -1761,6 +1834,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preview-start", metavar="TIME",
                         help="where the preview starts: seconds, mm:ss or h:mm:ss "
                         "(default: the middle of the set)")
+    parser.add_argument("--flash-limit", choices=list(FLASH_LIMITS), default=DEFAULT_FLASH_LIMIT,
+                        help="milkdrop: limit flashing (default), limit it more, or don't")
+    parser.add_argument("--favourites-only", action="store_true",
+                        help="milkdrop: play only your favourite presets (M in the live window)")
     parser.add_argument("--live", action="store_true",
                         help="live mode: play the Milkdrop presets (--presets, --preset-seconds, --no-shuffle, "
                              "--skip-slow-presets) in a window to the computer's sound, logging the presets "
@@ -1821,7 +1898,8 @@ def run_live_cli(args, parser) -> int:
         seconds = check_preset_seconds(args.preset_seconds)
         session = LiveSession(args.presets, seconds, not args.no_shuffle, args.skip_slow_presets, audio,
                               audio_name, on_preset=lambda name: print("Now: " + name, flush=True),
-                              pm_live=pm_live)
+                              pm_live=pm_live, flash_limit=args.flash_limit,
+                              favourites_only=args.favourites_only)
     except ValueError as exc:
         parser.error(str(exc))
     except VideoMakerError as exc:
@@ -1878,6 +1956,7 @@ def run_cli(argv) -> int:
                    presets_dir=args.presets, preset_seconds=args.preset_seconds,
                    shuffle=not args.no_shuffle, encoder=args.encoder,
                    skip_slow=args.skip_slow_presets, size_limit=not args.no_size_limit,
+                   flash_limit=args.flash_limit, favourites_only=args.favourites_only,
                    on_status=lambda text: sys.stderr.write(text + "\r"),
                    on_encoder=lambda name: sys.stderr.write("Encoder: {}\n".format(
                        "Mac hardware (VideoToolbox)" if name == "hardware" else "x264")))
@@ -1932,6 +2011,11 @@ class App:
             value="{:g}".format(self.settings.get("milkdrop_preset_seconds", DEFAULT_PRESET_SECONDS)))
         self.shuffle = tk.BooleanVar(value=self.settings.get("milkdrop_shuffle", True))
         self.skip_slow = tk.BooleanVar(value=self.settings.get("milkdrop_skip_slow", False))
+        saved_flash = self.settings.get("milkdrop_flash_limit", DEFAULT_FLASH_LIMIT)
+        self.flash_limit = tk.StringVar(value=next(
+            (label for label, key in FLASH_LABELS.items() if key == saved_flash), next(iter(FLASH_LABELS))))
+        self.favourites_only = tk.BooleanVar(value=self.settings.get("milkdrop_favourites_only", False))
+        self.fav_window = None
         self.size_limit = tk.BooleanVar(value=self.settings.get("size_limit", True))
         ffmpeg = find_tool("ffmpeg")
         self.hardware_ok = bool(ffmpeg) and has_hardware_encoder(ffmpeg)
@@ -2002,19 +2086,28 @@ class App:
                         padx=(8, 0) if col == 2 else (0, 10) if col == 0 else 0)
         opts = ttk.Frame(frame)
         opts.grid(row=3, column=1, columnspan=2, sticky="w", pady=(0, 4))
-        ttk.Combobox(opts, textvariable=self.preset_seconds, state="readonly", width=4,
+        line = ttk.Frame(opts)
+        line.pack(anchor="w")
+        ttk.Combobox(line, textvariable=self.preset_seconds, state="readonly", width=4,
                      values=[str(n) for n in PRESET_SECONDS_CHOICES]).pack(side="left")
-        ttk.Label(opts, text="seconds per preset").pack(side="left", padx=(6, 14))
-        ttk.Checkbutton(opts, text="Shuffle", variable=self.shuffle).pack(side="left")
-        ttk.Checkbutton(opts, text="Skip slow presets", variable=self.skip_slow).pack(side="left", padx=(14, 0))
-        ttk.Button(opts, text="Get more presets…", command=lambda: open_path(PRESET_PACK_URL)).pack(
+        ttk.Label(line, text="seconds per preset").pack(side="left", padx=(6, 14))
+        ttk.Checkbutton(line, text="Shuffle", variable=self.shuffle).pack(side="left")
+        ttk.Checkbutton(line, text="Skip slow presets", variable=self.skip_slow).pack(side="left", padx=(14, 0))
+        ttk.Button(line, text="Get more presets…", command=lambda: open_path(PRESET_PACK_URL)).pack(
             side="left", padx=(14, 0))
+        line = ttk.Frame(opts)
+        line.pack(anchor="w", pady=(6, 0))
+        ttk.Combobox(line, textvariable=self.flash_limit, values=list(FLASH_LABELS), state="readonly",
+                     width=27).pack(side="left")
+        ttk.Checkbutton(line, text="Favourites only", variable=self.favourites_only).pack(side="left", padx=(14, 0))
+        ttk.Button(line, text="Favourites…", command=self.open_favourites).pack(side="left", padx=(14, 0))
         self.milkdrop_widgets.append(opts)
         hint = ttk.Label(frame, foreground="gray", wraplength=480, text=(
             "Leave the folder blank to use the built-in Nestwave presets, or choose a folder of "
             ".milk files (subfolders are searched too). MilkDrop3 .milk2 presets aren't supported. "
             "Skip slow presets times each preset first and leaves out the ones too heavy to draw in "
-            "real time: faster renders, a few presets fewer."))
+            "real time: faster renders, a few presets fewer. Limit flashing turns strobes and sudden "
+            "flashes into gentler pulses, for viewers sensitive to flashing light."))
         hint.grid(row=4, column=1, columnspan=2, sticky="w", pady=(0, 6))
         self.milkdrop_widgets.append(hint)
 
@@ -2102,6 +2195,105 @@ class App:
             else:
                 widget.grid_remove()
 
+    def _milkdrop_options(self) -> dict:
+        """The Milkdrop settings in the window, checked and saved."""
+        folder = self.presets_dir.get().strip()
+        options = {"presets_dir": folder or None,
+                   "preset_seconds": check_preset_seconds(self.preset_seconds.get()),
+                   "shuffle": bool(self.shuffle.get()),
+                   "skip_slow": bool(self.skip_slow.get()),
+                   "flash_limit": FLASH_LABELS.get(self.flash_limit.get(), DEFAULT_FLASH_LIMIT),
+                   "favourites_only": bool(self.favourites_only.get())}
+        if options["favourites_only"]:
+            favourite_presets()  # says so if there are none
+        self.settings.update(milkdrop_presets=folder, milkdrop_preset_seconds=options["preset_seconds"],
+                             milkdrop_shuffle=options["shuffle"], milkdrop_skip_slow=options["skip_slow"],
+                             milkdrop_flash_limit=options["flash_limit"],
+                             milkdrop_favourites_only=options["favourites_only"])
+        save_settings(self.settings)
+        return options
+
+    # favourites -------------------------------------------------------------
+
+    def open_favourites(self):
+        if self.fav_window is not None and self.fav_window.winfo_exists():
+            self.fav_window.deiconify()
+            self.fav_window.lift()
+            self._refresh_favourites()
+            return
+        win = self.fav_window = tk.Toplevel(self.root)
+        win.title("Favourite presets")
+        win.minsize(480, 300)
+        body = ttk.Frame(win, padding=12)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, wraplength=560, text=(
+            "Press M in the live window to add the preset that's playing (M again removes it), or add "
+            ".milk files here. Tick Favourites only to play just these, live or in a video.")).pack(
+            anchor="w", pady=(0, 8))
+        box = ttk.Frame(body)
+        box.pack(fill="both", expand=True)
+        self.fav_list = tk.Listbox(box, selectmode="extended", height=14, activestyle="none")
+        bar = ttk.Scrollbar(box, orient="vertical", command=self.fav_list.yview)
+        self.fav_list.configure(yscrollcommand=bar.set)
+        self.fav_list.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.fav_count = tk.StringVar()
+        ttk.Label(body, textvariable=self.fav_count, foreground="gray").pack(anchor="w", pady=(6, 0))
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(buttons, text="Add presets…", command=self._add_favourites).pack(side="left")
+        ttk.Button(buttons, text="Remove", command=self._remove_favourites).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Show the list file", command=self._show_favourites_file).pack(
+            side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Close", command=win.destroy).pack(side="right")
+        win.bind("<FocusIn>", lambda e: self._refresh_favourites() if e.widget is win else None)
+        self._refresh_favourites()
+
+    def _favourite_label(self, path):
+        """The preset's name, with its folder when that isn't the presets folder."""
+        name = os.path.basename(path)
+        within = lambda folder: folder and path.startswith(folder.rstrip(os.sep) + os.sep)
+        folder = self.presets_dir.get().strip()
+        if within(folder):
+            name = os.path.relpath(path, folder)
+        elif within(bundled_presets_dir()):
+            name += "   (built-in)"
+        else:
+            name += "   (in {})".format(os.path.basename(os.path.dirname(path)) or os.path.dirname(path))
+        return name if os.path.isfile(path) else name + "   (missing)"
+
+    def _refresh_favourites(self):
+        self.fav_paths = load_favourites()
+        self.fav_list.delete(0, "end")
+        for path in self.fav_paths:
+            self.fav_list.insert("end", self._favourite_label(path))
+        n = len(self.fav_paths)
+        self.fav_count.set("{} favourite{}".format(n, "" if n == 1 else "s") if n else "No favourites yet.")
+
+    def _add_favourites(self):
+        folder = self.presets_dir.get().strip() or bundled_presets_dir()
+        paths = filedialog.askopenfilenames(parent=self.fav_window, title="Add favourite presets",
+                                            initialdir=folder or None,
+                                            filetypes=[("Milkdrop presets", "*.milk")])
+        if not paths:
+            return
+        favs = load_favourites()
+        favs += [os.path.abspath(p) for p in paths if os.path.abspath(p) not in favs]
+        save_favourites(favs)
+        self._refresh_favourites()
+
+    def _remove_favourites(self):
+        chosen = {self.fav_paths[i] for i in self.fav_list.curselection()}
+        if chosen:
+            save_favourites([p for p in load_favourites() if p not in chosen])
+            self._refresh_favourites()
+
+    def _show_favourites_file(self):
+        path = favourites_path()
+        if not os.path.exists(path):
+            save_favourites([])
+        open_path(path, reveal=True)
+
     # live mode ------------------------------------------------------------
 
     def _refresh_live_inputs(self):
@@ -2136,16 +2328,15 @@ class App:
         label = self.live_input.get()
         audio = self.live_inputs.get(label, LIVE_SYSTEM_AUDIO)
         try:
-            folder = self.presets_dir.get().strip()
-            seconds = check_preset_seconds(self.preset_seconds.get())
-            self.settings.update(milkdrop_presets=folder, milkdrop_preset_seconds=seconds,
-                                 milkdrop_shuffle=bool(self.shuffle.get()),
-                                 milkdrop_skip_slow=bool(self.skip_slow.get()), live_audio=audio)
+            options = self._milkdrop_options()
+            self.settings["live_audio"] = audio
             save_settings(self.settings)
-            self.live = LiveSession(folder or None, seconds, bool(self.shuffle.get()), bool(self.skip_slow.get()),
-                                    audio, "Computer audio" if audio == LIVE_SYSTEM_AUDIO else label,
+            self.live = LiveSession(options["presets_dir"], options["preset_seconds"], options["shuffle"],
+                                    options["skip_slow"], audio,
+                                    "Computer audio" if audio == LIVE_SYSTEM_AUDIO else label,
                                     on_preset=lambda name: self.events.put(("live-preset", name)),
-                                    pm_live=self.pm_live_path)
+                                    pm_live=self.pm_live_path, flash_limit=options["flash_limit"],
+                                    favourites_only=options["favourites_only"])
         except (VideoMakerError, ValueError, OSError) as exc:
             self.live = None
             messagebox.showerror("Couldn't go live", str(exc), parent=self.root)
@@ -2254,20 +2445,14 @@ class App:
             preview_start = parse_timecode(text) if text else None
             milkdrop = None
             if visualizer == MILKDROP:
-                folder = self.presets_dir.get().strip()
-                milkdrop = {"presets_dir": folder or None,
-                            "preset_seconds": check_preset_seconds(self.preset_seconds.get()),
-                            "shuffle": bool(self.shuffle.get()),
-                            "skip_slow": bool(self.skip_slow.get())}
-                self.settings.update(milkdrop_presets=folder,
-                                     milkdrop_preset_seconds=milkdrop["preset_seconds"],
-                                     milkdrop_shuffle=milkdrop["shuffle"],
-                                     milkdrop_skip_slow=milkdrop["skip_slow"])
-                save_settings(self.settings)
+                milkdrop = self._milkdrop_options()
         except FFmpegNotFound as exc:
             messagebox.showerror("ffmpeg not found", str(exc), parent=self.root)
             return
         except ValueError as exc:
+            messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+            return
+        except VideoMakerError as exc:  # no favourites yet
             messagebox.showerror(APP_NAME, str(exc), parent=self.root)
             return
 

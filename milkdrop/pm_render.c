@@ -23,6 +23,9 @@
  * "<ms per frame>\t<path>", or "fail\t<path>" if it didn't load. Timing stops
  * early once a preset is clearly slower than --max-ms per frame.
  *
+ * --flash-rate R limits flashing: no part of the picture gets brighter or
+ * darker faster than R (linear luminance, 0-1) a second; see pm_flash.h.
+ *
  * Exit codes: 0 ok (also when the encoder stops reading early), 1 bad usage
  * or setup, 3 no preset could be loaded, 4 the audio couldn't be decoded.
  *
@@ -35,6 +38,7 @@
 #include <OpenGL/gl3.h>
 #include <projectM-4/projectM.h>
 #include "pm_common.h"
+#include "pm_flash.h"
 
 #include <math.h>
 #include <signal.h>
@@ -126,7 +130,7 @@ int main(int argc, char **argv) {
     int width = 1280, height = 720, fps = 30, mesh_x = 64, mesh_y = 48;
     list_t presets = {0};
     int bench = 0, bench_frames = 20;
-    double max_ms = 1e9;
+    double max_ms = 1e9, flash_rate = 0; /* 0: don't limit flashing */
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -145,13 +149,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--benchmark")) bench = 1;
         else if (!strcmp(a, "--frames") && more) bench_frames = atoi(argv[++i]);
         else if (!strcmp(a, "--max-ms") && more) max_ms = atof(argv[++i]);
+        else if (!strcmp(a, "--flash-rate") && more) flash_rate = atof(argv[++i]);
         else if (a[0] == '-' && a[1] == '-') die(1, "unknown option (see the usage in pm_render.c)");
         else list_add(&presets, a);
     }
     if ((!bench && (!audio || duration <= 0)) || presets.count == 0 || width < 16 || height < 16 || fps < 1
         || bench_frames < 1)
         die(1, "usage: pm_render --audio FILE --duration SECONDS [--start S] [--size WxH] [--fps N] "
-               "[--switch S] [--blend S] [--mesh WxH] [--textures DIR] [--ffmpeg PATH] "
+               "[--switch S] [--blend S] [--mesh WxH] [--textures DIR] [--ffmpeg PATH] [--flash-rate R] "
                "[--playlist FILE] [preset.milk...]\n"
                "       pm_render --benchmark [--size WxH] [--fps N] [--mesh WxH] [--frames N] "
                "[--max-ms MS] [--textures DIR] [--playlist FILE] [preset.milk...]");
@@ -215,6 +220,12 @@ int main(int argc, char **argv) {
         CGLDestroyContext(ctx);
         return rc;
     }
+
+    /* --flash-rate: limit flashing (see pm_flash.h); projectM draws into the
+     * limiter's target and frames are read from its result. */
+    flash_t flash;
+    if (flash_rate > 0 && !flash_init(&flash, width, height, flash_rate)) die(1, "can't set up the flash limiter");
+    GLuint draw_fbo = flash_rate > 0 ? flash_target(&flash) : fbo;
 
     char qaudio[8192], qffmpeg[4096], cmd[16384];
     shell_quote(qaudio, sizeof qaudio, audio);
@@ -280,8 +291,9 @@ int main(int argc, char **argv) {
         if (got < want_samples) memset(pcm + 2 * got, 0, sizeof(float) * 2 * (want_samples - got));
         projectm_pcm_add_float(pm, pcm, (unsigned int)want_samples, PROJECTM_STEREO);
 
-        render_one(pm, fbo, width, height, t);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        render_one(pm, draw_fbo, width, height, t);
+        GLuint shown = flash_rate > 0 ? flash_apply(&flash, 1.0 / fps) : fbo;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, shown);
         glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
         if (f >= settled_from) {
             int slot_in_window = seen % window, now_flat = is_flat(pixels, width, height);

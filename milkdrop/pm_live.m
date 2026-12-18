@@ -4,7 +4,8 @@
  *
  *   pm_live --playlist presets.txt --switch 30 --log "Live 2026-12-17 21.30.txt" \
  *           [--audio system|test|silent|DEVICE-UID] [--audio-name NAME] \
- *           [--presets-dir DIR] [--blend S] [--skip-slow] [--textures DIR] [--icon FILE]
+ *           [--presets-dir DIR] [--blend S] [--skip-slow] [--favorites FILE] [--flash-rate R]
+ *           [--textures DIR] [--icon FILE]
  *   pm_live --list-inputs           one "UID<tab>name" line per audio input, on stdout
  *   pm_live --simulate SECONDS ...  no window or sound: render offscreen with a
  *                                   test signal on a simulated clock (for tests);
@@ -13,7 +14,9 @@
  * "system" (the default) records what every app is playing with a Core Audio
  * process tap (macOS 14.2 or later), which asks for permission once. Presets
  * play in playlist order, --switch seconds each, cross-fading. Keys: Space or
- * Right next, Left back, L lock, M mark, F full screen, N names, H help.
+ * Right next, Left back, L lock, M favourite (or not: saved to --favorites,
+ * one path per line), F full screen, N names, H help. --flash-rate limits
+ * flashing (see pm_flash.h).
  * A preset that sits on one flat colour, or on black, for 3 seconds while
  * there's sound (after its cross-fade in) is skipped; with --skip-slow so is one that draws at under 30
  * frames a second. Each preset shown goes in the --log file as it happens
@@ -34,6 +37,7 @@
 
 #include <projectM-4/projectM.h>
 #include "pm_common.h"
+#include "pm_flash.h"
 
 #include <signal.h>
 #include <stdatomic.h>
@@ -269,7 +273,12 @@ typedef enum { SRC_CAPTURE, SRC_TEST, SRC_SILENT } source_t;
 
 typedef struct {
     projectm_handle pm;
-    list_t presets, marked;
+    list_t presets, favs, added; /* favourites (full paths); those added this session (names) */
+    const char *fav_path;        /* where favourites are saved, or NULL */
+    double flash_rate;           /* > 0: limit flashing (pm_flash.h) */
+    flash_t fl;
+    int fl_ready;
+    double prev_frame_t;
     const char *presets_dir;
     double switch_every, blend;
     int skip_slow, show_names;
@@ -355,6 +364,48 @@ static int live_play(live_t *L, long from, double t, const char *note, int remem
     return idx;
 }
 
+static int list_find(const list_t *l, const char *s) {
+    for (int i = 0; i < l->count; i++)
+        if (!strcmp(l->items[i], s)) return i;
+    return -1;
+}
+
+static void list_remove(list_t *l, int at) {
+    free(l->items[at]);
+    memmove(l->items + at, l->items + at + 1, sizeof(char *) * (size_t)(l->count - at - 1));
+    l->count--;
+}
+
+static int is_favourite(const live_t *L) {
+    return L->idx >= 0 && list_find(&L->favs, L->presets.items[L->idx]) >= 0;
+}
+
+/* Favourites: one full preset path per line. Written whole, through a
+ * temporary file, so the app never reads half a list. */
+static void favs_load(live_t *L) {
+    FILE *f = L->fav_path ? fopen(L->fav_path, "r") : NULL;
+    if (!f) return;
+    char line[4096];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] && list_find(&L->favs, line) < 0) list_add(&L->favs, line);
+    }
+    fclose(f);
+}
+
+static void favs_save(live_t *L) {
+    if (!L->fav_path) return;
+    char tmp[4200];
+    snprintf(tmp, sizeof tmp, "%s.tmp", L->fav_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        fprintf(stderr, "pm_live: can't save favourites\n");
+        return;
+    }
+    for (int i = 0; i < L->favs.count; i++) fprintf(f, "%s\n", L->favs.items[i]);
+    if (fclose(f) != 0 || rename(tmp, L->fav_path) != 0) fprintf(stderr, "pm_live: can't save favourites\n");
+}
+
 static void live_key(live_t *L, char key, double t) {
     switch (key) {
     case 'n':
@@ -372,12 +423,19 @@ static void live_key(live_t *L, char key, double t) {
         reset_checks(L, t);
         log_line(L, t, L->locked ? "Locked on this preset" : "Unlocked", NULL);
         break;
-    case 'm': {
-        const char *name = short_name(L, L->presets.items[L->idx]);
-        int already = 0;
-        for (int i = 0; i < L->marked.count; i++) already |= !strcmp(L->marked.items[i], name);
-        if (!already) list_add(&L->marked, name);
-        log_line(L, t, "* Marked", name);
+    case 'm': { /* favourite, or not */
+        const char *path = L->presets.items[L->idx], *name = short_name(L, path);
+        int at = list_find(&L->favs, path), added = list_find(&L->added, name);
+        if (at < 0) {
+            list_add(&L->favs, path);
+            if (added < 0) list_add(&L->added, name);
+            log_line(L, t, "* Added to favourites", name);
+        } else {
+            list_remove(&L->favs, at);
+            if (added >= 0) list_remove(&L->added, added);
+            log_line(L, t, "Removed from favourites", name);
+        }
+        favs_save(L);
         break;
     }
     }
@@ -431,12 +489,32 @@ static void live_frame(live_t *L, double t, GLuint fbo, int width, int height, i
 
     if (!L->locked && t - L->loaded_at >= L->switch_every) live_play(L, L->idx + 1, t, NULL, 1);
 
+    /* With the flash limiter, projectM draws into its target and the
+     * limited picture is copied to `fbo`. */
+    GLuint draw = fbo, shown = fbo;
+    if (L->flash_rate > 0) {
+        if (!L->fl_ready) {
+            if (!flash_init(&L->fl, width, height, L->flash_rate)) die(1, "can't set up the flash limiter");
+            L->fl_ready = 1;
+        } else if (L->fl.width != width || L->fl.height != height) {
+            flash_resize(&L->fl, width, height);
+        }
+        draw = flash_target(&L->fl);
+    }
     projectm_set_frame_time(L->pm, t);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, draw);
     glViewport(0, 0, width, height);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    projectm_opengl_render_frame_fbo(L->pm, fbo);
+    projectm_opengl_render_frame_fbo(L->pm, draw);
+    if (L->flash_rate > 0) {
+        shown = flash_apply(&L->fl, L->prev_frame_t >= 0 ? t - L->prev_frame_t : 1.0 / 60);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, shown);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    }
+    L->prev_frame_t = t;
     L->frames_since++;
 
     if (L->locked || L->presets.count < 2) return;
@@ -452,7 +530,7 @@ static void live_frame(live_t *L, double t, GLuint fbo, int width, int height, i
                 if (!L->pixels) die(1, "out of memory");
                 L->pixels_cap = need;
             }
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, shown);
             glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, L->pixels);
             int at = L->win_seen % WINDOW_SAMPLES, flat = is_flat(L->pixels, width, height);
             L->win_flat += flat - L->win[at];
@@ -481,9 +559,9 @@ static void live_finish(live_t *L, double t) {
     clock_at(clock, sizeof clock, L, t);
     hms(at, sizeof at, t);
     fprintf(L->log, "\nEnded at %s after %s. Presets shown: %d.\n", clock, at, L->shown);
-    if (L->marked.count) {
-        fprintf(L->log, "\nMarked:\n");
-        for (int i = 0; i < L->marked.count; i++) fprintf(L->log, "  %s\n", L->marked.items[i]);
+    if (L->added.count) {
+        fprintf(L->log, "\nAdded to favourites:\n");
+        for (int i = 0; i < L->added.count; i++) fprintf(L->log, "  %s\n", L->added.items[i]);
     }
     fclose(L->log);
     L->log = NULL;
@@ -601,13 +679,14 @@ static double g_t0;
 static LiveController *g_controller;
 
 static NSString *const kHelp =
-    @"Space or → next preset   ← back   L lock   M mark   F full screen   N names   H help";
+    @"Space or → next preset   ← back   L lock   M favourite   F full screen   N names   H help";
 
 static void on_change(const char *name, const char *note) {
-    NSString *title = [NSString stringWithFormat:@"Nestwave Live — %s", name];
-    g_controller.window.title = title;
+    const char *star = is_favourite(&g_live) ? "★ " : "";
+    g_controller.window.title = [NSString stringWithFormat:@"Nestwave Live — %s%s", star, name];
     if (g_live.shown > 1 && (g_live.show_names || note)) /* the first time, the help is showing */
-        [g_controller showOverlay:[NSString stringWithFormat:@"%s%s%s", name, note ? "   " : "", note ? note : ""]
+        [g_controller showOverlay:[NSString stringWithFormat:@"%s%s%s%s", star, name, note ? "   " : "",
+                                                             note ? note : ""]
                           seconds:4];
 }
 
@@ -653,8 +732,11 @@ static void on_change(const char *name, const char *note) {
                           seconds:3];
     } else if (c == 'm') {
         live_key(&g_live, 'm', t);
-        [g_controller showOverlay:[NSString stringWithFormat:@"Marked %s",
-                                      short_name(&g_live, g_live.presets.items[g_live.idx])]
+        const char *name = short_name(&g_live, g_live.presets.items[g_live.idx]);
+        int fav = is_favourite(&g_live);
+        g_controller.window.title = [NSString stringWithFormat:@"Nestwave Live — %s%s", fav ? "★ " : "", name];
+        [g_controller showOverlay:[NSString stringWithFormat:fav ? @"★ Added to favourites: %s"
+                                                                 : @"Removed from favourites: %s", name]
                           seconds:3];
     } else if (c == 'f') [self.window toggleFullScreen:nil];
     else if (c == 27 || code == 53) {
@@ -825,6 +907,7 @@ int main(int argc, char **argv) {
         L->idx = -1;
         L->heard_at = -1;
         L->show_names = 1;
+        L->prev_frame_t = -1;
 
         for (int i = 1; i < argc; i++) {
             const char *a = argv[i];
@@ -843,6 +926,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(a, "--icon") && more) icon = argv[++i];
             else if (!strcmp(a, "--mesh") && more) sscanf(argv[++i], "%dx%d", &mesh_x, &mesh_y);
             else if (!strcmp(a, "--skip-slow")) L->skip_slow = 1;
+            else if (!strcmp(a, "--favorites") && more) L->fav_path = argv[++i];
+            else if (!strcmp(a, "--flash-rate") && more) L->flash_rate = atof(argv[++i]);
             else if (!strcmp(a, "--simulate") && more) simulate_for = atof(argv[++i]);
             else if (!strcmp(a, "--size") && more) sscanf(argv[++i], "%dx%d", &width, &height);
             else if (!strcmp(a, "--fps") && more) fps = atoi(argv[++i]);
@@ -853,7 +938,7 @@ int main(int argc, char **argv) {
         if (L->presets.count == 0 || L->switch_every <= 0 || width < 16 || height < 16 || fps < 1)
             die(1, "usage: pm_live --playlist FILE [--switch S] [--log FILE] "
                    "[--audio system|test|silent|DEVICE-UID] [--audio-name NAME] [--presets-dir DIR] "
-                   "[--blend S] [--skip-slow] [--textures DIR] [--icon FILE]\n"
+                   "[--blend S] [--skip-slow] [--favorites FILE] [--flash-rate R] [--textures DIR] [--icon FILE]\n"
                    "       pm_live --list-inputs");
         if (L->blend < 0) L->blend = 0;
         if (L->blend > L->switch_every / 2) L->blend = L->switch_every / 2;
@@ -868,6 +953,7 @@ int main(int argc, char **argv) {
             audio_name = L->source == SRC_TEST ? "Test signal" : L->source == SRC_SILENT ? "None"
                          : !strcmp(audio, "system") ? "Computer audio" : audio;
         L->started = time(NULL);
+        favs_load(L);
         live_start_log(L, log_path, audio_name);
 
         if (simulate_for > 0) return simulate(L, simulate_for, width, height, fps, keys, textures, mesh_x, mesh_y);

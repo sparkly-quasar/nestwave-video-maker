@@ -160,3 +160,63 @@ def test_the_preset_after_a_flat_one_is_not_blamed(audio, tmp_path):
     aurora = os.path.join(PRESETS, "Nestwave - Aurora.milk")
     frames, switches = render(audio, [flat, NIGHT_DRIVE, aurora], tmp_path, duration=10, blend=2.5)
     assert [name for _, name in switches] == ["flat.milk", "Nestwave - Night Drive.milk"]
+
+
+# A hard strobe: the whole picture between black and white 4 times a second.
+STROBE = (["ret = 0;"], ["ret = step(0.5, frac(time * 4));"])
+
+
+def _flash_check():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "flash_check", os.path.join(os.path.dirname(__file__), os.pardir, "scripts", "flash_check.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _limited(audio, presets, tmp_path, duration, rate):
+    playlist = tmp_path / "playlist.txt"
+    playlist.write_text("\n".join(presets) + "\n", encoding="utf-8")
+    cmd = [PM_RENDER, "--audio", audio, "--duration", str(duration), "--size", "{}x{}".format(W, H),
+           "--fps", "30", "--switch", "30", "--blend", "1", "--mesh", "32x24", "--playlist", str(playlist)]
+    if rate:
+        cmd += ["--flash-rate", str(rate)]
+    result = subprocess.run(cmd, capture_output=True, timeout=120)
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    n = W * H * 4
+    return [result.stdout[i:i + n] for i in range(0, len(result.stdout), n)]
+
+
+def _grid(frame, fc):
+    """An RGBA frame (bottom-up) averaged down to flash_check's grid."""
+    out = bytearray()
+    cw, ch = W // fc.GRID_W, H // fc.GRID_H
+    for gy in range(fc.GRID_H):
+        for gx in range(fc.GRID_W):
+            for c in range(3):
+                total = 0
+                for y in range(gy * ch, gy * ch + ch, 2):
+                    row = y * W * 4
+                    for x in range(gx * cw, gx * cw + cw, 2):
+                        total += frame[row + x * 4 + c]
+                out.append(total // (((ch + 1) // 2) * ((cw + 1) // 2)))
+    return bytes(out)
+
+
+def test_the_flash_limit_tames_a_strobe(audio, tmp_path):
+    fc = _flash_check()
+    strobe = write_preset(tmp_path / "strobe.milk", *STROBE)
+    wild = fc.analyze_frames((_grid(f, fc) for f in _limited(audio, [strobe], tmp_path, 4, 0)), 30)
+    assert wild["max_flashes"] >= 4 and wild["failing"]
+    calm = fc.analyze_frames((_grid(f, fc) for f in _limited(audio, [strobe], tmp_path, 4, 0.6)), 30)
+    assert calm["max_flashes"] <= 3 and not calm["failing"] and not calm["red_failing"]
+
+
+def test_the_flash_limit_leaves_a_steady_picture_alone(audio, tmp_path):
+    flat = write_preset(tmp_path / "flat.milk", *FLAT)
+    plain = _limited(audio, [flat], tmp_path, 2, 0)
+    limited = _limited(audio, [flat], tmp_path, 2, 0.6)
+    assert len(plain) == len(limited) == 60
+    for a, b in zip(plain[30:], limited[30:]):  # once it's settled
+        assert max(abs(x - y) for x, y in zip(a[::97], b[::97])) <= 2

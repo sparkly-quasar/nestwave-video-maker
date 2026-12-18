@@ -342,7 +342,7 @@ def test_cli_visualizer_makes_visual_optional(monkeypatch):
     assert seen == {"audio": "set.wav", "visual": "", "out": "x.mp4", "visualizer": "scope",
                     "preview_seconds": 30, "preview_start": 3600, "presets_dir": None,
                     "preset_seconds": nvm.DEFAULT_PRESET_SECONDS, "shuffle": True, "encoder": "auto",
-                    "skip_slow": False, "size_limit": True}
+                    "skip_slow": False, "size_limit": True, "flash_limit": "limit", "favourites_only": False}
 
 
 @pytest.mark.parametrize("args", [["--preview-length", "45"], ["--preview-start", "soon"],

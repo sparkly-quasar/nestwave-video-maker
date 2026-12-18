@@ -17,7 +17,7 @@ AURORA = os.path.join(PRESETS, "Nestwave - Aurora.milk")
 BASS_BLOOM = os.path.join(PRESETS, "Nestwave - Bass Bloom.milk")
 
 
-def simulate(tmp_path, presets, seconds, switch=6, keys=None, audio=None, blend=2.5):
+def simulate(tmp_path, presets, seconds, switch=6, keys=None, audio=None, blend=2.5, extra=()):
     playlist = tmp_path / "playlist.txt"
     playlist.write_text("\n".join(presets) + "\n", encoding="utf-8")
     log = tmp_path / "session.txt"
@@ -28,6 +28,7 @@ def simulate(tmp_path, presets, seconds, switch=6, keys=None, audio=None, blend=
         cmd += ["--keys", keys]
     if audio:
         cmd += ["--audio", audio]
+    cmd += list(extra)
     result = subprocess.run(cmd, capture_output=True, timeout=120)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     text = log.read_text(encoding="utf-8")
@@ -47,19 +48,42 @@ def test_the_log_lists_each_preset_with_its_time(tmp_path):
 
 
 @needs_pm_live
-def test_keys_skip_go_back_lock_and_mark(tmp_path):
+def test_keys_skip_go_back_lock_and_favourite(tmp_path):
+    favs = tmp_path / "favourites.txt"
+    favs.write_text(NIGHT_DRIVE + "\n", encoding="utf-8")
     text, rows = simulate(tmp_path, [AURORA, BASS_BLOOM, NIGHT_DRIVE], 20, switch=6,
-                          keys="1=n,2=n,3=p,4=m,5=l,15=l")
+                          keys="1=n,2=n,3=p,4=m,5=l,15=l", extra=["--favorites", str(favs)])
     assert rows == [
         ("0:00:00", "Nestwave - Aurora.milk", ""),
         ("0:00:01", "Nestwave - Bass Bloom.milk", "(next)"),
         ("0:00:02", "Nestwave - Night Drive.milk", "(next)"),
         ("0:00:03", "Nestwave - Bass Bloom.milk", "(back)"),
-        ("0:00:04", "* Marked  Nestwave - Bass Bloom.milk", ""),
+        ("0:00:04", "* Added to favourites  Nestwave - Bass Bloom.milk", ""),
         ("0:00:05", "Locked on this preset", ""),  # so no switch at 9 s
         ("0:00:15", "Unlocked", ""),
     ]
-    assert text.endswith("Presets shown: 4.\n\nMarked:\n  Nestwave - Bass Bloom.milk\n")
+    assert text.endswith("Presets shown: 4.\n\nAdded to favourites:\n  Nestwave - Bass Bloom.milk\n")
+    # saved straight away, after the ones already there
+    assert nvm.load_favourites(str(favs)) == [NIGHT_DRIVE, BASS_BLOOM]
+
+
+@needs_pm_live
+def test_m_again_takes_a_favourite_off(tmp_path):
+    favs = tmp_path / "favourites.txt"
+    favs.write_text(AURORA + "\n" + NIGHT_DRIVE + "\n", encoding="utf-8")
+    text, rows = simulate(tmp_path, [AURORA, BASS_BLOOM], 4, switch=30, keys="1=m,2=m,3=m",
+                          extra=["--favorites", str(favs)])
+    assert [r[1] for r in rows[1:]] == ["Removed from favourites  Nestwave - Aurora.milk",
+                                        "* Added to favourites  Nestwave - Aurora.milk",
+                                        "Removed from favourites  Nestwave - Aurora.milk"]
+    assert "Added to favourites:" not in text  # it didn't stay added
+    assert nvm.load_favourites(str(favs)) == [NIGHT_DRIVE]
+
+
+@needs_pm_live
+def test_live_runs_with_the_flash_limit(tmp_path):
+    text, rows = simulate(tmp_path, [AURORA, BASS_BLOOM], 7, switch=4, extra=["--flash-rate", "0.6"])
+    assert [r[1] for r in rows] == ["Nestwave - Aurora.milk", "Nestwave - Bass Bloom.milk"]
 
 
 @needs_pm_live
@@ -176,3 +200,65 @@ def test_no_pm_live_is_a_clear_error(tmp_path, monkeypatch):
     monkeypatch.setattr(nvm, "find_pm_live", lambda: None)
     with pytest.raises(nvm.VideoMakerError, match="Live mode isn't available"):
         nvm.LiveSession(PRESETS, 30, log_dir=str(tmp_path))
+
+
+def test_live_command_passes_favourites_and_flash_rate():
+    cmd = nvm.build_live_command("pm_live", "list.txt", "log.txt", favourites="/f/favourites.txt", flash=0.6)
+    assert cmd[cmd.index("--favorites") + 1] == "/f/favourites.txt"
+    assert cmd[cmd.index("--flash-rate") + 1] == "0.6"
+    assert "--flash-rate" not in nvm.build_live_command("pm_live", "list.txt", "log.txt", flash=0)
+
+
+def test_favourites_round_trip(tmp_path):
+    path = str(tmp_path / "sub" / "favourites.txt")
+    assert nvm.load_favourites(path) == []
+    nvm.save_favourites(["/a.milk", "/b.milk"], path)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("/a.milk\n\n/c.milk\r\n")  # repeats and blank lines are dropped
+    assert nvm.load_favourites(path) == ["/a.milk", "/b.milk", "/c.milk"]
+
+
+def test_favourites_only_keeps_the_ones_still_there(tmp_path):
+    path = str(tmp_path / "favourites.txt")
+    nvm.save_favourites([AURORA, str(tmp_path / "gone.milk")], path)
+    assert nvm.favourite_presets(path) == [AURORA]
+    nvm.save_favourites([], path)
+    with pytest.raises(nvm.VideoMakerError, match="no favourite presets"):
+        nvm.favourite_presets(path)
+
+
+def test_session_with_favourites_only(tmp_path, monkeypatch):
+    favs = str(tmp_path / "favourites.txt")
+    nvm.save_favourites([BASS_BLOOM], favs)
+    seen = {}
+
+    class FakePopen:
+        def __init__(self, cmd, **kw):
+            seen["cmd"] = cmd
+            seen["playlist"] = open(cmd[cmd.index("--playlist") + 1], encoding="utf-8").read()
+            self.stderr = iter(())
+            self.pid = 1
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(nvm.subprocess, "Popen", FakePopen)
+    session = nvm.LiveSession(None, 30, True, False, log_dir=str(tmp_path), pm_live="pm_live",
+                              favourites_only=True, favourites=favs, flash_limit="more")
+    session.wait()
+    assert seen["playlist"] == BASS_BLOOM + "\n"
+    assert seen["cmd"][seen["cmd"].index("--favorites") + 1] == favs
+    assert seen["cmd"][seen["cmd"].index("--flash-rate") + 1] == "0.3"
+
+
+@pytest.mark.parametrize("limit,rate", [(None, 0.6), ("limit", 0.6), ("more", 0.3), ("off", 0.0)])
+def test_flash_rates(limit, rate):
+    assert nvm.flash_rate(limit) == rate
+
+
+def test_flash_rate_rejects_unknown():
+    with pytest.raises(ValueError):
+        nvm.flash_rate("lots")

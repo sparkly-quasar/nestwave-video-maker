@@ -9,7 +9,9 @@ or real Milkdrop presets), which can also be laid over your image or video.
 - 720p, 1080p, 1440p or 2160p (4K); **Fit** (black bars) or **Fill** (crop)
 - Three built-in visualizers: classic LED bars + oscilloscope, constant-Q spectrum, mirrored scope
 - **Milkdrop** visualizer (macOS): classic `.milk` presets rendered with [projectM](https://github.com/projectM-visualizer/projectm), changing on a timer
-- **Live mode** (macOS): play the Milkdrop presets in a window, full screen if you like, to whatever your Mac is playing, with keys to skip, go back, lock and mark presets, and a log of every preset shown
+- **Live mode** (macOS): play the Milkdrop presets in a window, full screen if you like, to whatever your Mac is playing, with keys to skip, go back, lock and favourite presets, and a log of every preset shown
+- **Limit flashing** (on by default): Milkdrop strobes and sudden flashes become gentler pulses, to keep under the photosensitive-epilepsy guideline of 3 flashes a second
+- **Favourites**: press M in the live window to save a preset; play only your favourites, live or in a video
 - **Preview** 15–30 seconds from any point in the set before committing to a full render
 - Progress bar with time left; **Cancel** deletes the partial file
 - Can be built into a double-clickable macOS app
@@ -120,13 +122,15 @@ python3 nestwave_video_maker.py --audio set.wav --visualizer milkdrop --presets 
 | `--out` | output `.mp4` |
 | `--res` | `720`, `1080` (default), `1440`, `2160` |
 | `--skip-slow-presets` | Milkdrop: leave out presets too heavy to draw in real time |
+| `--flash-limit` | Milkdrop: `limit` (default), `more`, or `off` (see Limit flashing) |
+| `--favourites-only` | Milkdrop: play only your favourite presets |
 | `--encoder` | `auto` (default: the Mac hardware encoder when available), `hardware` or `x264` |
 | `--no-size-limit` | Don't cap the bitrate of busy scenes (best quality, much bigger files) |
 | `--fill` | crop to fill instead of black bars |
 | `--preview` | render a short preview only |
 | `--preview-length` | 15–30 seconds (default 20) |
 | `--preview-start` | where the preview starts: seconds, `mm:ss` or `h:mm:ss` (default: middle of the set) |
-| `--live` | live mode instead of a video: uses `--presets`, `--preset-seconds`, `--no-shuffle` and `--skip-slow-presets`; Ctrl-C ends it |
+| `--live` | live mode instead of a video: uses `--presets`, `--preset-seconds`, `--no-shuffle`, `--skip-slow-presets`, `--flash-limit` and `--favourites-only`; Ctrl-C ends it |
 | `--live-audio` | live mode: an audio input (name or UID) instead of the Mac's sound |
 | `--list-live-inputs` | list the audio inputs for `--live-audio` |
 
@@ -193,10 +197,54 @@ ships inside the Mac app, and from source you build it with `milkdrop/build.sh` 
   test of 60 random Cream of the Crop presets, it left out 12, the slowest drawing 4–8 frames a second. The timings are
   remembered, so the next render and any preview start straight away and pick the same presets.
 
+### Limit flashing
+
+Some Milkdrop presets strobe: the whole screen flips between dark and bright several times a second,
+or flashes saturated red. That can trigger seizures in people with photosensitive epilepsy. The
+guideline broadcasters and the web use (WCAG 2.3.1, ITU-R BT.1702, the "Harding test") is no more than
+3 flashes a second over a large part of the screen, where a flash is a swing in brightness of 10% or
+more of white and back.
+
+So the app limits flashing, for videos and Live mode alike, unless you turn it off. After projectM
+draws each frame, the picture is followed in small patches, each a 48th of the width across. A patch
+that would get brighter or darker faster than the limit is cross-faded from the frame before, so it
+changes by exactly the limit; red may only rise half as fast. A strobe becomes a soft pulse, a sudden
+white flash a quick fade, and busy high-contrast detail that churns every frame a calmer, softer blur.
+Anything that changes more slowly than the limit, which is most of what most presets do, passes
+through untouched.
+
+| Setting | Each patch's brightness may change by | |
+|---|---|---|
+| Limit flashing (recommended) | 60% of white a second | at 3 flashes a second or faster, a swing of at most 10%: under the guideline |
+| Limit flashing more | 30% of white a second | for viewers who'd rather avoid flicker altogether |
+| Don't limit flashing | no limit | the presets as their authors made them |
+
+Measured on 200 random Cream of the Crop presets, 6 seconds each, to 20 minutes of a DJ set, with
+`scripts/flash_check.py`:
+
+| Setting | Presets over the limit | Most flashes in a second, any one patch |
+|---|---|---|
+| Don't limit flashing | 111 of 200 (46 of them with red flashes too) | 15 |
+| Limit flashing (recommended) | 0 | 7, never over a large enough area to count |
+| Limit flashing more | 0 | 4 |
+
+The guideline is the one the free [PEAT](https://trace.umd.edu/peat/) tool checks. To check a finished
+video yourself, run `scripts/flash_check.py video.mp4`: it applies the same rules (general and red
+flashes, more than 3 in any second over a quarter of the central field of view) and lists the times of
+anything over the limit. It averages the picture into 48 × 27 areas, so treat it as a guide; for a
+certified result, use PEAT or a Harding test.
+
+### Favourites
+
+Press **M** in the live window to add the preset that's playing to your favourites (**M** again takes it
+off). **Favourites…** in the app lists them, adds `.milk` files and removes them. Tick **Favourites
+only** to play just those, live or in a video. They're saved, one path per line, in `favourites.txt`
+beside the app's settings (`~/Library/Application Support/Nestwave Video Maker/`).
+
 ### Live mode
 
 **Go live** (or `--live` on the command line) opens a *Nestwave Live* window that plays your Milkdrop
-presets, with the same folder, preset length, shuffle and *Skip slow presets* settings, to the sound
+presets, with the same folder, preset length, shuffle, *Skip slow presets*, flashing and favourites settings, to the sound
 your Mac is playing right now: Rekordbox, Traktor, Music, a browser, anything. Nothing is recorded or
 saved except the log. Pick **Computer audio** (macOS 14.2 or later) or an audio input, such as an audio
 interface or mixer that your decks feed, from the menu beside the button.
@@ -211,7 +259,7 @@ input, then go live again.
 | Space or → | next preset |
 | ← | back to the one before |
 | L | lock: stay on this preset until you press L again |
-| M | mark this preset as a favourite in the log |
+| M | add this preset to your favourites (M again takes it off) |
 | F, or double-click | full screen (Esc leaves it) |
 | N | show preset names as they change, or not |
 | H | the list of keys |
@@ -224,19 +272,19 @@ without sound.
 
 **Session log:** every session writes `Live <date> <time>.txt` to `~/Music/Nestwave Live Sessions`
 (**Session logs** opens the folder) as it goes. It lists the clock time, time into the session and name
-of every preset shown, and why one was skipped. When the session ends, it adds the presets you marked:
+of every preset shown, and why one was skipped. When the session ends, it lists the favourites you added:
 
 ```
    Clock      Time  Preset
 21:30:05   0:00:00  Nestwave - Aurora.milk
 21:30:35   0:00:30  Nestwave - Night Drive.milk
-21:30:41   0:00:36  * Marked  Nestwave - Night Drive.milk
+21:30:41   0:00:36  * Added to favourites  Nestwave - Night Drive.milk
 21:31:02   0:00:57  Nestwave - Tide Pool.milk  (next)
 21:31:40   0:01:35  Nestwave - Bass Bloom.milk  (skipped ahead: stuck on one colour)
 
 Ended at 22:45:10 after 1:15:05. Presets shown: 142.
 
-Marked:
+Added to favourites:
   Nestwave - Night Drive.milk
 ```
 
@@ -303,7 +351,7 @@ python3 -m venv .venv
 `tests/test_command.py` covers the pure command-building functions; `tests/test_integration.py`
 renders short clips with ffmpeg and checks them with ffprobe (skipped if ffmpeg isn't installed);
 `tests/test_milkdrop.py` and `tests/test_pm_render.py` cover the Milkdrop pipeline and
-`tests/test_live.py` live mode (their renders are skipped until you run `milkdrop/build.sh`; live mode's
+`tests/test_live.py` live mode and favourites (their renders are skipped until you run `milkdrop/build.sh`; live mode's
 run offscreen on a simulated clock, with no window or sound).
 
 ## Releasing
