@@ -132,6 +132,7 @@ python3 nestwave_video_maker.py --audio set.wav --visualizer milkdrop --presets 
 | `--preview-start` | where the preview starts: seconds, `mm:ss` or `h:mm:ss` (default: middle of the set) |
 | `--live` | live mode instead of a video: uses `--presets`, `--preset-seconds`, `--no-shuffle`, `--skip-slow-presets`, `--flash-limit` and `--favourites-only`; Ctrl-C ends it |
 | `--live-audio` | live mode: an audio input (name or UID) instead of the Mac's sound |
+| `--live-quality` | live mode: `standard` (default), `airplay` or `full` (see Live mode) |
 | `--list-live-inputs` | list the audio inputs for `--live-audio` |
 
 With no arguments, the app opens the GUI.
@@ -261,6 +262,7 @@ input, then go live again.
 | L | lock: stay on this preset until you press L again |
 | M | add this preset to your favourites (M again takes it off) |
 | F, or double-click | full screen (Esc leaves it) |
+| Q | the next quality setting: Standard, Best for AirPlay, Full resolution |
 | N | show preset names as they change, or not |
 | H | the list of keys |
 
@@ -269,6 +271,20 @@ Each one changes after its time with a 2.5-second blend. A preset that shows one
 black for 3 seconds while music is playing is skipped. With *Skip slow presets*, so is one that draws
 fewer than 30 frames a second on your Mac. Quiet patches don't count, since everything goes dark
 without sound.
+
+**Live quality:** pick it under **Go live**, or press **Q** in the live window to compare them on your
+screen.
+
+| Setting | Draws | For |
+|---|---|---|
+| Standard | one pixel per point, 60 frames a second | most screens |
+| Best for AirPlay | the same, 30 frames a second | a TV over AirPlay |
+| Full resolution | every pixel, 60 frames a second | a 4K TV on a cable, or a Retina screen |
+
+AirPlay sends your screen as compressed video: at most 1080p on an Apple TV HD, at about 8 Mbit/s when
+measured, however busy the picture is. Milkdrop needs far more than that, so the picture goes soft and blocky. At 30
+frames a second each frame gets about twice the data. Full resolution doesn't help over AirPlay, and it's
+up to four times the work: heavy presets may stutter, so consider *Skip slow presets* with it.
 
 **Session log:** every session writes `Live <date> <time>.txt` to `~/Music/Nestwave Live Sessions`
 (**Session logs** opens the folder) as it goes. It lists the clock time, time into the session and name

@@ -145,10 +145,10 @@ def test_build_live_command():
                                  "/presets", skip_slow=True)
     assert cmd == ["/x/pm_live", "--playlist", "/t/pl.txt", "--log", "/logs/Live.txt", "--switch", "30",
                    "--blend", "2.5", "--mesh", "{}x{}".format(*nvm.MILKDROP_MESH), "--audio", "system",
-                   "--audio-name", "Computer audio", "--presets-dir", "/presets", "--textures", "/presets",
+                   "--quality", "standard", "--audio-name", "Computer audio", "--presets-dir", "/presets", "--textures", "/presets",
                    "--skip-slow"]
     bare = nvm.build_live_command("/x/pm_live", "/t/pl.txt", "/l.txt")
-    assert "--skip-slow" not in bare and "--presets-dir" not in bare and bare[-2:] == ["--audio", "system"]
+    assert "--skip-slow" not in bare and "--presets-dir" not in bare and bare[-2:] == ["--quality", "standard"]
 
 
 def test_preset_lines_from_both_tools_parse():
@@ -262,3 +262,32 @@ def test_flash_rates(limit, rate):
 def test_flash_rate_rejects_unknown():
     with pytest.raises(ValueError):
         nvm.flash_rate("lots")
+
+
+@pytest.mark.parametrize("given,passed", [(None, "standard"), ("airplay", "airplay"), ("full", "full")])
+def test_live_command_passes_the_quality(given, passed):
+    cmd = nvm.build_live_command("pm_live", "list.txt", "log.txt", quality=given)
+    assert cmd[cmd.index("--quality") + 1] == passed
+
+
+def test_unknown_live_quality_is_refused():
+    with pytest.raises(ValueError, match="standard, airplay, full"):
+        nvm.live_quality("4k")
+    assert set(nvm.LIVE_QUALITY_LABELS.values()) == set(nvm.LIVE_QUALITIES)
+
+
+@needs_pm_live
+def test_pm_live_knows_the_same_qualities(tmp_path):
+    for quality in nvm.LIVE_QUALITIES:
+        _, rows = simulate(tmp_path, [AURORA], 1, extra=["--quality", quality])
+        assert [r[1] for r in rows] == ["Nestwave - Aurora.milk"]
+    bad = subprocess.run([PM_LIVE, "--simulate", "1", "--quality", "4k", AURORA], capture_output=True, timeout=30)
+    assert bad.returncode == 1 and b"standard, airplay or full" in bad.stderr
+
+
+@needs_pm_live
+def test_a_stuck_preset_is_caught_on_a_4k_screen(tmp_path):
+    """Big frames are checked from a smaller copy."""
+    flat = write_preset(tmp_path / "flat.milk", *FLAT)
+    _, rows = simulate(tmp_path, [flat, AURORA], 5, switch=30, blend=0, extra=["--size", "3840x2160", "--fps", "8"])
+    assert rows[1][1:] == ("Nestwave - Aurora.milk", "(skipped ahead: stuck on one colour)")

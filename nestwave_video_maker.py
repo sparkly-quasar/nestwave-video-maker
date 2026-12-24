@@ -955,8 +955,11 @@ def find_presets(folder: str):
 
 LIVE_SYSTEM_AUDIO = "system"
 LIVE_SYSTEM_LABEL = "Computer audio (everything playing)"
+LIVE_QUALITIES = ("standard", "airplay", "full")
+LIVE_QUALITY_LABELS = {"Standard": "standard", "Best for AirPlay (30 frames a second)": "airplay",
+                       "Full resolution (4K and Retina)": "full"}
 LIVE_KEYS_HINT = ("In the live window: Space or \u2192 next preset, \u2190 back, L lock, M favourite, "
-                  "F full screen, H help. Close the window to end the session.")
+                  "F full screen, Q quality, H help. Close the window to end the session.")
 _LIVE_EXITS = {
     1: "Live mode couldn't start.",
     3: "None of the presets could be loaded.",
@@ -999,6 +1002,14 @@ def live_log_path(folder: str, when=None) -> str:
     return path
 
 
+def live_quality(quality) -> str:
+    """A LIVE_QUALITIES value, or ValueError (None: the default)."""
+    quality = quality or LIVE_QUALITIES[0]
+    if quality not in LIVE_QUALITIES:
+        raise ValueError("Live quality must be one of: {}".format(", ".join(LIVE_QUALITIES)))
+    return quality
+
+
 def parse_live_inputs(text: str):
     """[(uid, name)] from `pm_live --list-inputs`. Pure."""
     inputs = []
@@ -1021,11 +1032,11 @@ def list_live_inputs(pm_live: str):
 
 def build_live_command(pm_live, playlist, log, preset_seconds=DEFAULT_PRESET_SECONDS,
                        audio=LIVE_SYSTEM_AUDIO, audio_name=None, presets_dir=None, skip_slow=False,
-                       blend=MILKDROP_BLEND_SECONDS, favourites=None, flash=0.0) -> list:
+                       blend=MILKDROP_BLEND_SECONDS, favourites=None, flash=0.0, quality=None) -> list:
     """pm_live argument list. Pure."""
     cmd = [pm_live, "--playlist", playlist, "--log", log,
            "--switch", "{:g}".format(float(preset_seconds)), "--blend", "{:g}".format(float(blend)),
-           "--mesh", "{}x{}".format(*MILKDROP_MESH), "--audio", audio]
+           "--mesh", "{}x{}".format(*MILKDROP_MESH), "--audio", audio, "--quality", live_quality(quality)]
     if audio_name:
         cmd += ["--audio-name", audio_name]
     if presets_dir:
@@ -1048,7 +1059,7 @@ class LiveSession:
     def __init__(self, presets_dir=None, preset_seconds=DEFAULT_PRESET_SECONDS, shuffle=True,
                  skip_slow=False, audio=LIVE_SYSTEM_AUDIO, audio_name=None, log_dir=None,
                  on_preset=None, pm_live=None, flash_limit=None, favourites_only=False,
-                 favourites=None):
+                 favourites=None, quality=None):
         self.pm_live = pm_live or find_pm_live()
         if not self.pm_live:
             raise VideoMakerError("Live mode isn't available in this copy of the app (pm_live is missing).")
@@ -1056,7 +1067,7 @@ class LiveSession:
         favourites = favourites or favourites_path()
         found = favourite_presets(favourites) if favourites_only else find_presets(folder)[0]
         presets = order_presets(found, shuffle, "live {}".format(time.time()))
-        flash = flash_rate(flash_limit)
+        flash, quality = flash_rate(flash_limit), live_quality(quality)
         os.makedirs(os.path.dirname(favourites), exist_ok=True)
         log_dir = log_dir or default_live_log_dir()
         os.makedirs(log_dir, exist_ok=True)
@@ -1068,7 +1079,8 @@ class LiveSession:
         self.shown = 0
         self._errors = []
         cmd = build_live_command(self.pm_live, self.playlist, self.log, preset_seconds, audio,
-                                 audio_name, folder, skip_slow, favourites=favourites, flash=flash)
+                                 audio_name, folder, skip_slow, favourites=favourites, flash=flash,
+                                 quality=quality)
         try:
             self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.PIPE, **_subprocess_kwargs())
@@ -1845,6 +1857,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--live-audio", metavar="INPUT",
                         help="live mode: record this audio input (name or UID, see --list-live-inputs) "
                              "instead of the computer's sound")
+    parser.add_argument("--live-quality", choices=LIVE_QUALITIES, default=LIVE_QUALITIES[0],
+                        help="live mode: standard (default), airplay (30 frames a second, so AirPlay's fixed "
+                             "data rate goes further) or full (every pixel of a 4K or Retina screen)")
     parser.add_argument("--list-live-inputs", action="store_true", help="list the audio inputs for --live-audio")
     parser.add_argument("--check-update", action="store_true",
                         help="check GitHub for a newer release and exit")
@@ -1899,7 +1914,7 @@ def run_live_cli(args, parser) -> int:
         session = LiveSession(args.presets, seconds, not args.no_shuffle, args.skip_slow_presets, audio,
                               audio_name, on_preset=lambda name: print("Now: " + name, flush=True),
                               pm_live=pm_live, flash_limit=args.flash_limit,
-                              favourites_only=args.favourites_only)
+                              favourites_only=args.favourites_only, quality=args.live_quality)
     except ValueError as exc:
         parser.error(str(exc))
     except VideoMakerError as exc:
@@ -2016,6 +2031,9 @@ class App:
             (label for label, key in FLASH_LABELS.items() if key == saved_flash), next(iter(FLASH_LABELS))))
         self.favourites_only = tk.BooleanVar(value=self.settings.get("milkdrop_favourites_only", False))
         self.fav_window = None
+        self.live_quality = tk.StringVar(value=next(
+            (label for label, key in LIVE_QUALITY_LABELS.items() if key == self.settings.get("live_quality")),
+            next(iter(LIVE_QUALITY_LABELS))))
         self.size_limit = tk.BooleanVar(value=self.settings.get("size_limit", True))
         ffmpeg = find_tool("ffmpeg")
         self.hardware_ok = bool(ffmpeg) and has_hardware_encoder(ffmpeg)
@@ -2115,14 +2133,20 @@ class App:
         if self.pm_live_path:
             live_label = ttk.Label(frame, text="Live")
             live_label.grid(row=5, column=0, sticky="w", pady=4)
-            live = ttk.Frame(frame)
-            live.grid(row=5, column=1, columnspan=2, sticky="w", pady=4)
+            rows = ttk.Frame(frame)
+            rows.grid(row=5, column=1, columnspan=2, sticky="w", pady=4)
+            live, quality_row = ttk.Frame(rows), ttk.Frame(rows)
+            live.pack(anchor="w")
+            quality_row.pack(anchor="w", pady=(6, 0))
             self.live_input_box = ttk.Combobox(live, textvariable=self.live_input, state="readonly", width=34,
                                                postcommand=self._refresh_live_inputs)
             self.live_input_box.pack(side="left")
             self.live_btn = ttk.Button(live, text="Go live", command=self.toggle_live)
             self.live_btn.pack(side="left", padx=(8, 0))
             ttk.Button(live, text="Session logs", command=self.open_live_logs).pack(side="left", padx=(8, 0))
+            ttk.Label(quality_row, text="Live quality").pack(side="left")
+            ttk.Combobox(quality_row, textvariable=self.live_quality, values=list(LIVE_QUALITY_LABELS),
+                         state="readonly", width=36).pack(side="left", padx=(8, 0))
             self._refresh_live_inputs()
 
         file_row(6, self.visual_label, self.visual, self.choose_visual)
@@ -2329,14 +2353,15 @@ class App:
         audio = self.live_inputs.get(label, LIVE_SYSTEM_AUDIO)
         try:
             options = self._milkdrop_options()
-            self.settings["live_audio"] = audio
+            quality = LIVE_QUALITY_LABELS.get(self.live_quality.get())
+            self.settings.update(live_audio=audio, live_quality=quality)
             save_settings(self.settings)
             self.live = LiveSession(options["presets_dir"], options["preset_seconds"], options["shuffle"],
                                     options["skip_slow"], audio,
                                     "Computer audio" if audio == LIVE_SYSTEM_AUDIO else label,
                                     on_preset=lambda name: self.events.put(("live-preset", name)),
                                     pm_live=self.pm_live_path, flash_limit=options["flash_limit"],
-                                    favourites_only=options["favourites_only"])
+                                    favourites_only=options["favourites_only"], quality=quality)
         except (VideoMakerError, ValueError, OSError) as exc:
             self.live = None
             messagebox.showerror("Couldn't go live", str(exc), parent=self.root)

@@ -5,7 +5,7 @@
  *   pm_live --playlist presets.txt --switch 30 --log "Live 2026-12-17 21.30.txt" \
  *           [--audio system|test|silent|DEVICE-UID] [--audio-name NAME] \
  *           [--presets-dir DIR] [--blend S] [--skip-slow] [--favorites FILE] [--flash-rate R]
- *           [--textures DIR] [--icon FILE]
+ *           [--quality standard|airplay|full] [--textures DIR] [--icon FILE]
  *   pm_live --list-inputs           one "UID<tab>name" line per audio input, on stdout
  *   pm_live --simulate SECONDS ...  no window or sound: render offscreen with a
  *                                   test signal on a simulated clock (for tests);
@@ -15,7 +15,7 @@
  * process tap (macOS 14.2 or later), which asks for permission once. Presets
  * play in playlist order, --switch seconds each, cross-fading. Keys: Space or
  * Right next, Left back, L lock, M favourite (or not: saved to --favorites,
- * one path per line), F full screen, N names, H help. --flash-rate limits
+ * one path per line), F full screen, Q quality, N names, H help. --flash-rate limits
  * flashing (see pm_flash.h).
  * A preset that sits on one flat colour, or on black, for 3 seconds while
  * there's sound (after its cross-fade in) is skipped; with --skip-slow so is one that draws at under 30
@@ -43,6 +43,7 @@
 #include <stdatomic.h>
 #include <time.h>
 
+#define CHECK_WIDTH 1920    /* widest frame read back for the flat check */
 #define SAMPLE_EVERY 0.25 /* seconds between picture checks */
 #define WINDOW_SAMPLES ((int)(SOLID_SECONDS / SAMPLE_EVERY + 0.5))
 #define SILENCE_RMS 0.002 /* about -54 dBFS */
@@ -271,6 +272,16 @@ static int start_input_capture(capture_t *c, const char *uid, char *err, size_t 
 
 typedef enum { SRC_CAPTURE, SRC_TEST, SRC_SILENT } source_t;
 
+/* --quality, or Q in the window. Standard draws one pixel per point, 60 times
+ * a second. AirPlay sends a screen as video at a fixed rate (about 8 Mbit/s,
+ * 1080p), far too little for Milkdrop at 60 frames a second, so "airplay"
+ * draws 30 and each frame gets twice the data. "full" draws every pixel of a
+ * Retina or 4K screen: up to four times the work. */
+typedef enum { Q_STANDARD, Q_AIRPLAY, Q_FULL, Q_COUNT } quality_t;
+static const char *const kQualityArgs[Q_COUNT] = {"standard", "airplay", "full"};
+static const char *const kQualityNames[Q_COUNT] = {"Standard", "Best for AirPlay", "Full resolution"};
+static int quality_fps(int q) { return q == Q_AIRPLAY ? 30 : 60; }
+
 typedef struct {
     projectm_handle pm;
     list_t presets, favs, added; /* favourites (full paths); those added this session (names) */
@@ -282,6 +293,8 @@ typedef struct {
     const char *presets_dir;
     double switch_every, blend;
     int skip_slow, show_names;
+    int quality;             /* a quality_t: how big and how often frames are drawn */
+    GLuint small_fbo, small_tex; /* for the flat check on big pictures */
     source_t source;
     FILE *log;
     time_t started;          /* wall clock at t = 0 */
@@ -524,15 +537,35 @@ static void live_frame(live_t *L, double t, GLuint fbo, int width, int height, i
             L->win_seen = L->win_flat = 0;
             memset(L->win, 0, sizeof L->win);
         } else {
-            size_t need = (size_t)width * (size_t)height * 4;
+            /* Reading back a 4K frame stalls the picture: check a small copy. */
+            GLuint from = shown;
+            int rw = width, rh = height;
+            if (width > CHECK_WIDTH) {
+                rw = CHECK_WIDTH;
+                rh = (int)((double)height * CHECK_WIDTH / width);
+                if (!L->small_fbo) {
+                    glGenFramebuffers(1, &L->small_fbo);
+                    glGenTextures(1, &L->small_tex);
+                }
+                glBindTexture(GL_TEXTURE_2D, L->small_tex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, rw, rh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, shown);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, L->small_fbo);
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, L->small_tex, 0);
+                glBlitFramebuffer(0, 0, width, height, 0, 0, rw, rh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                from = L->small_fbo;
+            }
+            size_t need = (size_t)rw * (size_t)rh * 4;
             if (need > L->pixels_cap) {
                 L->pixels = realloc(L->pixels, need);
                 if (!L->pixels) die(1, "out of memory");
                 L->pixels_cap = need;
             }
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, shown);
-            glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, L->pixels);
-            int at = L->win_seen % WINDOW_SAMPLES, flat = is_flat(L->pixels, width, height);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
+            glReadPixels(0, 0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, L->pixels);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            int at = L->win_seen % WINDOW_SAMPLES, flat = is_flat(L->pixels, rw, rh);
             L->win_flat += flat - L->win[at];
             L->win[at] = (unsigned char)flat;
             L->win_seen++;
@@ -547,7 +580,8 @@ static void live_frame(live_t *L, double t, GLuint fbo, int width, int height, i
         if (!visible || since < SLOW_FROM || t < L->settled_at) L->frames_since = 0;
         else if (since >= SLOW_FROM + SLOW_FOR) {
             L->speed_checked = 1;
-            if (L->frames_since < SLOW_FPS * SLOW_FOR * 0.9)
+            double need = fmin(SLOW_FPS, 0.8 * quality_fps(L->quality)); /* some slack when 30 is the aim */
+            if (L->frames_since < need * SLOW_FOR * 0.9)
                 live_play(L, L->idx + 1, t, "(skipped ahead: too slow to draw smoothly)", 1);
         }
     }
@@ -586,7 +620,7 @@ static void live_setup_projectm(live_t *L, const char *textures, int mesh_x, int
     L->pm = projectm_create();
     if (!L->pm) die(1, "projectm_create failed");
     projectm_set_mesh_size(L->pm, (size_t)mesh_x, (size_t)mesh_y);
-    projectm_set_fps(L->pm, 60);
+    projectm_set_fps(L->pm, quality_fps(L->quality));
     projectm_set_preset_locked(L->pm, true); /* we switch presets ourselves */
     projectm_set_hard_cut_enabled(L->pm, false);
     projectm_set_preset_duration(L->pm, 1e9);
@@ -670,7 +704,7 @@ static double g_t0;
 @property(strong) NSTimer *timer, *overlayTimer;
 @property(assign) NSPoint lastMouse;
 @property(assign) double mouseMovedAt;
-@property(assign) BOOL warnedNoSound, started;
+@property(assign) BOOL warnedNoSound, started, skipTick;
 @property(copy) NSString *textures;
 @property(assign) int meshX, meshY;
 - (void)showOverlay:(NSString *)text seconds:(double)seconds;
@@ -679,7 +713,7 @@ static double g_t0;
 static LiveController *g_controller;
 
 static NSString *const kHelp =
-    @"Space or → next preset   ← back   L lock   M favourite   F full screen   N names   H help";
+    @"Space or → next preset   ← back   L lock   M favourite   F full screen   Q quality   N names   H help";
 
 static void on_change(const char *name, const char *note) {
     const char *star = is_favourite(&g_live) ? "★ " : "";
@@ -692,6 +726,19 @@ static void on_change(const char *name, const char *note) {
 
 @implementation LiveView
 - (BOOL)acceptsFirstResponder { return YES; }
+
+- (void)setQuality:(int)q {
+    g_live.quality = q;
+    self.wantsBestResolutionOpenGLSurface = q == Q_FULL;
+    [self.openGLContext makeCurrentContext];
+    [self.openGLContext update];
+    projectm_set_fps(g_live.pm, quality_fps(q));
+    reset_checks(&g_live, mono_seconds() - g_t0);
+    NSRect px = [self convertRectToBacking:self.bounds];
+    [g_controller showOverlay:[NSString stringWithFormat:@"Quality: %s (%d × %d, %d frames a second)",
+                                  kQualityNames[q], (int)NSWidth(px), (int)NSHeight(px), quality_fps(q)]
+                      seconds:4];
+}
 
 - (void)prepareOpenGL {
     [super prepareOpenGL];
@@ -744,7 +791,8 @@ static void on_change(const char *name, const char *note) {
     } else if (c == 'n') {
         g_live.show_names = !g_live.show_names;
         [g_controller showOverlay:g_live.show_names ? @"Preset names on" : @"Preset names off" seconds:2];
-    } else if (c == 'h' || c == '?') [g_controller showOverlay:kHelp seconds:6];
+    } else if (c == 'q') [self setQuality:(g_live.quality + 1) % Q_COUNT];
+    else if (c == 'h' || c == '?') [g_controller showOverlay:kHelp seconds:6];
     else [super keyDown:e];
 }
 
@@ -778,7 +826,8 @@ static void on_change(const char *name, const char *note) {
     NSOpenGLPixelFormat *pf = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
     if (!pf) die(1, "no OpenGL 4.1 pixel format");
     self.view = [[LiveView alloc] initWithFrame:frame pixelFormat:pf];
-    self.view.wantsBestResolutionOpenGLSurface = NO; /* points, not Retina pixels: heavy presets keep up */
+    /* Points, not Retina pixels, unless asked: heavy presets keep up. */
+    self.view.wantsBestResolutionOpenGLSurface = g_live.quality == Q_FULL;
     self.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [box addSubview:self.view];
 
@@ -814,7 +863,8 @@ static void on_change(const char *name, const char *note) {
 
 - (void)tick:(NSTimer *)timer {
     (void)timer;
-    [self.view setNeedsDisplay:YES];
+    self.skipTick = !self.skipTick && quality_fps(g_live.quality) == 30; /* every other one */
+    if (!self.skipTick) [self.view setNeedsDisplay:YES];
     double now = mono_seconds();
     NSPoint mouse = NSEvent.mouseLocation;
     if (!NSEqualPoints(mouse, self.lastMouse)) {
@@ -928,7 +978,13 @@ int main(int argc, char **argv) {
             else if (!strcmp(a, "--skip-slow")) L->skip_slow = 1;
             else if (!strcmp(a, "--favorites") && more) L->fav_path = argv[++i];
             else if (!strcmp(a, "--flash-rate") && more) L->flash_rate = atof(argv[++i]);
-            else if (!strcmp(a, "--simulate") && more) simulate_for = atof(argv[++i]);
+            else if (!strcmp(a, "--quality") && more) {
+                const char *q = argv[++i];
+                L->quality = -1;
+                for (int k = 0; k < Q_COUNT; k++)
+                    if (!strcmp(q, kQualityArgs[k])) L->quality = k;
+                if (L->quality < 0) die(1, "--quality is standard, airplay or full");
+            } else if (!strcmp(a, "--simulate") && more) simulate_for = atof(argv[++i]);
             else if (!strcmp(a, "--size") && more) sscanf(argv[++i], "%dx%d", &width, &height);
             else if (!strcmp(a, "--fps") && more) fps = atoi(argv[++i]);
             else if (!strcmp(a, "--keys") && more) keys = argv[++i];
@@ -938,7 +994,8 @@ int main(int argc, char **argv) {
         if (L->presets.count == 0 || L->switch_every <= 0 || width < 16 || height < 16 || fps < 1)
             die(1, "usage: pm_live --playlist FILE [--switch S] [--log FILE] "
                    "[--audio system|test|silent|DEVICE-UID] [--audio-name NAME] [--presets-dir DIR] "
-                   "[--blend S] [--skip-slow] [--favorites FILE] [--flash-rate R] [--textures DIR] [--icon FILE]\n"
+                   "[--blend S] [--skip-slow] [--favorites FILE] [--flash-rate R] "
+                   "[--quality standard|airplay|full] [--textures DIR] [--icon FILE]\n"
                    "       pm_live --list-inputs");
         if (L->blend < 0) L->blend = 0;
         if (L->blend > L->switch_every / 2) L->blend = L->switch_every / 2;
